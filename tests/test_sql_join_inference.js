@@ -499,6 +499,56 @@ function runTest() {
   if (!attrSql.includes("dds.core.account_property_group_detail")) {
     throw new Error("Промежуточная таблица-мост account_property_group_detail обязана остаться в запросе для связи с account_property_detail");
   }
+  const expectedNestedBridge = [
+    "    LEFT JOIN (",
+    "        dds.core.account_property_group_detail apgd",
+    "        JOIN dds.core.account_property_detail apd"
+  ].join("\n");
+  if (!attrSql.includes(expectedNestedBridge)) {
+    throw new Error("Таблица-мост apgd без выбранных колонок должна объединяться с дочерней apd в скобочный LEFT JOIN (apgd JOIN apd ...)");
+  }
+  if (attrSql.includes("LEFT JOIN dds.core.account_property_detail apd")) {
+    throw new Error("Дочерняя таблица apd за таблицей-мостом не должна оставаться плоским LEFT JOIN (иначе пустые группы дадут дубли [NULL])");
+  }
+  const nestedOnIdx = attrSql.indexOf("    ) ON apgd.");
+  const validApgdIdx = attrSql.indexOf("AND i.valid_from >= apgd.dwh_start_date", nestedOnIdx);
+  const validApdIdx = attrSql.indexOf("AND i.valid_from >= apd.dwh_start_date", nestedOnIdx);
+  if (nestedOnIdx === -1 || validApgdIdx === -1 || validApdIdx === -1) {
+    throw new Error("Условия i.valid_from для моста apgd и потомка apd должны находиться во внешнем ON за пределами скобок (...)");
+  }
+
+  // 15a. Атрибутивный режим + фильтр WHERE на дочернюю таблицу apd за мостом apgd (сценарий tariff_plan)
+  const attrFilteredBridgeSql = generateSqlTemplate(attrTables.slice(0, 3), {
+    catalogData,
+    enableTimelineSlicing: true,
+    timelineColumns: {
+      "dds.core.account_detail": ["account_status"],
+      "dds.core.account_property_detail": ["property_value_txt"]
+    },
+    userTableFilters: {
+      "dds.core.account_property_detail": "WHERE group_cd = 'tariff_plan'"
+    }
+  });
+  if (!attrFilteredBridgeSql.includes("WITH filtered_apd AS") ||
+      !attrFilteredBridgeSql.includes("    LEFT JOIN (\n        dds.core.account_property_group_detail apgd\n        JOIN filtered_apd apd")) {
+    throw new Error("В атрибутивном режиме с WHERE-фильтром на дочернюю таблицу за мостом должен строиться LEFT JOIN (apgd JOIN filtered_apd apd)");
+  }
+
+  // 15b. Если у самой таблицы-моста выбрана хотя бы одна колонка — вложенная группировка не применяется
+  const attrWithBridgeColSql = generateSqlTemplate(attrTables.slice(0, 3), {
+    catalogData,
+    enableTimelineSlicing: true,
+    timelineColumns: {
+      "dds.core.account_detail": ["account_status"],
+      "dds.core.account_property_group_detail": ["group_cd"],
+      "dds.core.account_property_detail": ["property_value_txt"]
+    }
+  });
+  if (attrWithBridgeColSql.includes("LEFT JOIN (\n        dds.core.account_property_group_detail") ||
+      !attrWithBridgeColSql.includes("LEFT JOIN dds.core.account_property_group_detail apgd\n        ON") ||
+      !attrWithBridgeColSql.includes("LEFT JOIN dds.core.account_property_detail apd\n        ON")) {
+    throw new Error("Когда у промежуточной таблицы выбраны колонки, она должна соединяться обычным плоским LEFT JOIN");
+  }
   if (attrSql.includes("FROM dds.core.card_detail") || attrSql.includes("LEFT JOIN dds.core.card_detail")) {
     throw new Error("Неиспользуемая листовая LEFT JOIN таблица card_detail не должна дробить timeline_events и попадать в JOIN");
   }

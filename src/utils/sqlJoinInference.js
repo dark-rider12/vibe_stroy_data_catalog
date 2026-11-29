@@ -207,7 +207,7 @@ export function extractCleanKeyCondition(condition, leftAlias, rightAlias, leftT
 
     // Проверяем, что один операнд принадлежит left, а другой right
     const oneLeftOneRight = (leftAliases.has(a1) && rightAliases.has(a2)) ||
-                            (leftAliases.has(a2) && rightAliases.has(a1));
+      (leftAliases.has(a2) && rightAliases.has(a1));
 
     if (oneLeftOneRight || (!a1 && !a2) || (!leftAlias && !rightAlias)) {
       validClauses.push(cleanClause);
@@ -1788,12 +1788,42 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
       return result;
     };
 
+    const fromKey = getTableKey(fromTable);
+    const resolvedColsByKey = new Map();
+    resolvedColsByKey.set(fromKey, resolveSelectedCols(fromTable, fromAlias));
+    for (const j of effectiveJoinPlan) {
+      resolvedColsByKey.set(getTableKey(j.table), resolveSelectedCols(j.table, j.alias));
+    }
+
     const trackedCols = [
-      ...resolveSelectedCols(fromTable, fromAlias),
-      ...effectiveJoinPlan.flatMap(j => resolveSelectedCols(j.table, j.alias))
+      ...(resolvedColsByKey.get(fromKey) || []),
+      ...effectiveJoinPlan.flatMap(j => resolvedColsByKey.get(getTableKey(j.table)) || [])
     ];
     const trackedOutNames = trackedCols.map(c => c.outName);
     const statePartitionCols = [...fromKeyCols, ...trackedOutNames, "_tl_is_deleted"];
+
+    // Группировка цепочек «таблица-мост (0 колонок, LEFT JOIN) -> потомок (LEFT JOIN)» в скобочный LEFT JOIN (... JOIN ...),
+    // чтобы неиспользованные группы в таблице-мосте (например, другие группы свойств без подходящего дочернего значения) не плодили дубли [NULL].
+    const childrenByParent = new Map();
+    for (const j of effectiveJoinPlan) {
+      const parentKey = (j.parentTableKey || "").toLowerCase();
+      if (!parentKey) continue;
+      if (!childrenByParent.has(parentKey)) childrenByParent.set(parentKey, []);
+      childrenByParent.get(parentKey).push(j);
+    }
+
+    const extractConditionAliases = (condStr) => {
+      const cleaned = String(condStr || "").replace(/'(?:''|[^'])*'/g, " ");
+      const aliases = new Set();
+      const aliasRe = /\b([a-zA-Z_][a-zA-Z0-9_]*)\.[a-zA-Z_][a-zA-Z0-9_]*/g;
+      let match;
+      while ((match = aliasRe.exec(cleaned)) !== null) {
+        aliases.add(match[1].toLowerCase());
+      }
+      return aliases;
+    };
+
+    const isLeftJoinNode = (jNode) => ((jNode.joinType || "LEFT JOIN").trim().toUpperCase() === "LEFT JOIN");
 
     // 4. CTE raw_attribute_slices: сбор только выбранных полей на элементарных интервалах
     lines.push("-- Отбор только выбранных полей на каждом элементарном интервале");
@@ -1811,13 +1841,62 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
     lines.push(`       AND i.valid_from >= ${fromAlias}.dwh_start_date`);
     lines.push(`       AND i.valid_from <  ${fromAlias}.dwh_end_date`);
 
+    const consumedKeys = new Set();
     for (const j of effectiveJoinPlan) {
-      const jFull = getSourceRef(j.table);
-      const jt = j.joinType === "INNER JOIN" ? "JOIN" : j.joinType;
-      lines.push(`    ${jt} ${jFull} ${j.alias}`);
-      lines.push(`        ON ${j.condition}`);
-      lines.push(`       AND i.valid_from >= ${j.alias}.dwh_start_date`);
-      lines.push(`       AND i.valid_from <  ${j.alias}.dwh_end_date`);
+      const jKey = getTableKey(j.table);
+      if (consumedKeys.has(jKey)) continue;
+
+      const chain = [j];
+      const chainAliases = new Set([j.alias.toLowerCase()]);
+      let cur = j;
+
+      while (true) {
+        const curKey = getTableKey(cur.table);
+        const curCols = resolvedColsByKey.get(curKey) || [];
+        if (!isLeftJoinNode(cur) || curCols.length > 0) break;
+
+        const children = childrenByParent.get(curKey) || [];
+        if (children.length !== 1) break;
+
+        const next = children[0];
+        const nextKey = getTableKey(next.table);
+        if (consumedKeys.has(nextKey) || !isLeftJoinNode(next)) break;
+
+        const nextAlias = next.alias.toLowerCase();
+        const candidateAliases = new Set(chainAliases);
+        candidateAliases.add(nextAlias);
+
+        const condAliases = extractConditionAliases(next.condition);
+        if (condAliases.size === 0 || [...condAliases].some(a => !candidateAliases.has(a))) break;
+
+        chain.push(next);
+        chainAliases.add(nextAlias);
+        consumedKeys.add(nextKey);
+        cur = next;
+      }
+
+      if (chain.length > 1) {
+        const first = chain[0];
+        lines.push("    LEFT JOIN (");
+        lines.push(`        ${getSourceRef(first.table)} ${first.alias}`);
+        for (let idx = 1; idx < chain.length; idx++) {
+          const step = chain[idx];
+          lines.push(`        JOIN ${getSourceRef(step.table)} ${step.alias}`);
+          lines.push(`            ON ${step.condition}`);
+        }
+        lines.push(`    ) ON ${first.condition}`);
+        for (const node of chain) {
+          lines.push(`     AND i.valid_from >= ${node.alias}.dwh_start_date`);
+          lines.push(`     AND i.valid_from <  ${node.alias}.dwh_end_date`);
+        }
+      } else {
+        const jFull = getSourceRef(j.table);
+        const jt = j.joinType === "INNER JOIN" ? "JOIN" : j.joinType;
+        lines.push(`    ${jt} ${jFull} ${j.alias}`);
+        lines.push(`        ON ${j.condition}`);
+        lines.push(`       AND i.valid_from >= ${j.alias}.dwh_start_date`);
+        lines.push(`       AND i.valid_from <  ${j.alias}.dwh_end_date`);
+      }
     }
 
     const ghostIndented = activeAliases.map(a => `${a}.dwh_start_date IS NOT NULL`).join("\n       OR ");
