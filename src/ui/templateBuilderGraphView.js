@@ -72,6 +72,9 @@ function renderGraphNodeBranch(node, context) {
   }
 
   const currentParentKey = node.parentKey || (planItem?.joinedWith ? getTableKey(planItem.joinedWith) : "");
+  const rawJoinType = (planItem?.joinType || "LEFT JOIN").toUpperCase();
+  const joinTypeLabel = rawJoinType === "INNER JOIN" ? "JOIN" : rawJoinType;
+  const activeCondition = (planItem?.condition || "").trim();
 
   let html = `
     <div class="tb-graph-branch ${isBase ? 'tb-graph-branch--root' : ''}" data-branch-key="${escapeHtml(key)}">
@@ -83,23 +86,27 @@ function renderGraphNodeBranch(node, context) {
           ${!isBase ? `<div class="tb-graph-port tb-graph-port--top" title="Входное соединение (от родителя)"></div>` : ''}
 
           <div class="tb-graph-card-header">
-            <div class="tb-graph-card-left">
-              <span class="tb-layer-badge tb-layer-badge--${escapeHtml(layer)}">${escapeHtml(layer.toUpperCase())}</span>
-              <span class="tb-graph-schema">${escapeHtml(t.schema)}</span>
-              <strong class="tb-graph-table" title="${escapeHtml(t.table)}">${escapeHtml(t.table)}</strong>
-              ${node.alias ? `<span class="tb-alias-pill">${escapeHtml(node.alias)}</span>` : ''}
+            <div class="tb-graph-card-meta">
+              <div class="tb-graph-card-left">
+                <span class="tb-layer-badge tb-layer-badge--${escapeHtml(layer)}">${escapeHtml(layer.toUpperCase())}</span>
+                <span class="tb-graph-schema">${escapeHtml(t.schema)}</span>
+                ${node.alias ? `<span class="tb-alias-pill" title="SQL-алиас">${escapeHtml(node.alias)}</span>` : ''}
+              </div>
+              <div class="tb-graph-card-right">
+                <button type="button" class="tb-btn-base ${isBase ? 'active' : ''}" 
+                        data-action="set-base" data-key="${escapeHtml(key)}"
+                        title="${isBase ? 'Базовая таблица (FROM)' : 'Сделать базовой таблицей (FROM)'}">
+                  ${isBase ? '★ FROM' : 'Сделать FROM'}
+                </button>
+                <button type="button" class="tb-btn-remove" 
+                        data-action="remove-table" data-key="${escapeHtml(key)}"
+                        title="Удалить из шаблона">
+                  ✕
+                </button>
+              </div>
             </div>
-            <div class="tb-graph-card-right">
-              <button type="button" class="tb-btn-base ${isBase ? 'active' : ''}" 
-                      data-action="set-base" data-key="${escapeHtml(key)}"
-                      title="${isBase ? 'Базовая таблица (FROM)' : 'Сделать базовой таблицей (FROM)'}">
-                ${isBase ? '★ FROM' : 'Сделать FROM'}
-              </button>
-              <button type="button" class="tb-btn-remove" 
-                      data-action="remove-table" data-key="${escapeHtml(key)}"
-                      title="Удалить из шаблона">
-                ✕
-              </button>
+            <div class="tb-graph-card-title-row">
+              <strong class="tb-graph-table" title="${escapeHtml(t.db)}.${escapeHtml(t.schema)}.${escapeHtml(t.table)}">${escapeHtml(t.table)}</strong>
             </div>
           </div>
   `;
@@ -107,6 +114,13 @@ function renderGraphNodeBranch(node, context) {
   if (!isBase) {
     html += `
       <div class="tb-graph-card-body">
+        ${activeCondition ? `
+          <div class="tb-graph-condition-pill" title="${escapeHtml(joinTypeLabel)} ON ${escapeHtml(activeCondition)}">
+            <span class="tb-graph-join-type">${escapeHtml(joinTypeLabel)}</span>
+            <code class="tb-graph-condition-code">${escapeHtml(activeCondition)}</code>
+          </div>
+        ` : ''}
+
         <div class="tb-graph-parent-row">
           <label class="tb-graph-label">Соединить с:</label>
           <select class="tb-graph-parent-select" data-key="${escapeHtml(key)}">

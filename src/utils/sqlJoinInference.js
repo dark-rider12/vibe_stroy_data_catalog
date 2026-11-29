@@ -1360,7 +1360,10 @@ export function canApplyTimelineSlicing(selectedTables, catalogData) {
   return selectedTables.every(t => hasHistoricalDates(t, catalogData));
 }
 
-function getTableColumns(tableObj, catalogData) {
+/**
+ * Возвращает объекты метаданных колонок таблицы из catalogData.
+ */
+export function getTableColumnObjects(tableObj, catalogData) {
   if (!tableObj || !catalogData) return [];
   const dbData = catalogData[tableObj.db] || catalogData[tableObj.db?.toLowerCase()] || catalogData[tableObj.db?.toUpperCase()];
   if (!dbData) return [];
@@ -1368,14 +1371,133 @@ function getTableColumns(tableObj, catalogData) {
   if (!schemaData) return [];
   const tblData = schemaData[tableObj.table] || schemaData[tableObj.table?.toLowerCase()] || schemaData[tableObj.table?.toUpperCase()];
   if (!tblData || !Array.isArray(tblData.columns)) return [];
-  return tblData.columns.map(c => c.name);
+  return tblData.columns;
+}
+
+function getTableColumns(tableObj, catalogData) {
+  return getTableColumnObjects(tableObj, catalogData).map(c => c.name);
+}
+
+/**
+ * Извлекает имена ключевых колонок базовой таблицы (FROM), по которым выполняется нарезка Timeline Slicing.
+ */
+export function extractTimelineMasterKeyCols(plan, catalogData) {
+  if (!plan || !plan.fromTable) return ["id"];
+  const { fromTable, fromAlias, joinPlan = [] } = plan;
+
+  const eqRegex = /\b([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\s*=\s*([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\b/g;
+  const equalities = [];
+  for (const j of joinPlan) {
+    let m;
+    const cond = j.condition || "";
+    while ((m = eqRegex.exec(cond)) !== null) {
+      equalities.push({
+        leftAlias: m[1].toLowerCase(),
+        leftCol: m[2].toLowerCase(),
+        rightAlias: m[3].toLowerCase(),
+        rightCol: m[4].toLowerCase()
+      });
+    }
+  }
+
+  const fromKeyCols = [];
+  for (const eq of equalities) {
+    if (eq.leftAlias === fromAlias.toLowerCase() && !fromKeyCols.includes(eq.leftCol)) {
+      fromKeyCols.push(eq.leftCol);
+    }
+    if (eq.rightAlias === fromAlias.toLowerCase() && !fromKeyCols.includes(eq.rightCol)) {
+      fromKeyCols.push(eq.rightCol);
+    }
+  }
+
+  // Fallback: если ключ не распознан из условий равенства, берем первый id / *_id столбец
+  if (fromKeyCols.length === 0) {
+    const fromCols = getTableColumns(fromTable, catalogData);
+    const idCol = fromCols.find(c => c.toLowerCase().endsWith("_id") && !TECHNICAL_COLUMN_NAMES.has(c.toLowerCase())) || fromCols[0] || "id";
+    fromKeyCols.push(idCol);
+  }
+
+  return fromKeyCols;
+}
+
+/**
+ * Вычисляет активные таблицы для Timeline Slicing в режиме выбора конкретных полей:
+ * оставляет таблицы с выбранными полями, INNER JOIN фильтры, а также предков-мосты в Join Tree
+ * и зависимости из условий JOIN.
+ */
+export function resolveTimelineActiveTableKeys(plan, timelineColumns, catalogData) {
+  if (!plan || !plan.fromTable) return new Set();
+  const { fromTable, fromAlias, joinPlan = [], aliasMap = {} } = plan;
+  const fromKey = getTableKey(fromTable);
+  const keyColSet = new Set(extractTimelineMasterKeyCols(plan, catalogData).map(k => k.toLowerCase()));
+
+  const selectedColsByTable = new Map();
+  if (timelineColumns && typeof timelineColumns === "object") {
+    for (const [k, cols] of Object.entries(timelineColumns)) {
+      if (Array.isArray(cols)) {
+        const filtered = cols.filter(c => {
+          const low = String(c).toLowerCase();
+          return !TECHNICAL_COLUMN_NAMES.has(low) && !keyColSet.has(low);
+        });
+        selectedColsByTable.set(k.toLowerCase(), filtered);
+      }
+    }
+  }
+
+  const joinByKey = new Map();
+  const aliasToKey = new Map();
+  aliasToKey.set(fromAlias.toLowerCase(), fromKey);
+  for (const [k, a] of Object.entries(aliasMap)) {
+    if (a) aliasToKey.set(String(a).toLowerCase(), k.toLowerCase());
+  }
+
+  const neededKeys = new Set([fromKey]);
+  const queue = [];
+
+  for (const j of joinPlan) {
+    const jKey = getTableKey(j.table);
+    joinByKey.set(jKey, j);
+    if (j.alias) aliasToKey.set(j.alias.toLowerCase(), jKey);
+
+    const hasPickedCols = (selectedColsByTable.get(jKey) || []).length > 0;
+    const isInnerJoin = (j.joinType || "").toUpperCase() === "JOIN" || (j.joinType || "").toUpperCase() === "INNER JOIN";
+    if (hasPickedCols || isInnerJoin) {
+      neededKeys.add(jKey);
+      queue.push(jKey);
+    }
+  }
+
+  while (queue.length > 0) {
+    const curKey = queue.shift();
+    const cur = joinByKey.get(curKey);
+    if (!cur) continue;
+
+    if (cur.parentTableKey && !neededKeys.has(cur.parentTableKey)) {
+      neededKeys.add(cur.parentTableKey);
+      queue.push(cur.parentTableKey);
+    }
+
+    // Проверяем упоминания алиасов других таблиц в условии ON
+    const refRegex = /\b([a-zA-Z0-9_]+)\.[a-zA-Z0-9_]+\b/g;
+    let m;
+    while ((m = refRegex.exec(cur.condition || "")) !== null) {
+      const refKey = aliasToKey.get(m[1].toLowerCase());
+      if (refKey && !neededKeys.has(refKey)) {
+        neededKeys.add(refKey);
+        queue.push(refKey);
+      }
+    }
+  }
+
+  return neededKeys;
 }
 
 /**
  * Генерирует SQL-шаблон с нарезкой временных интервалов (Timeline Slicing) для SCD Type 2 таблиц.
  */
-function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalogData) {
+function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalogData, timelineColumns = null) {
   const { fromTable, fromAlias, joinPlan, explanations } = plan;
+  const isCustomAttributeMode = timelineColumns !== null && typeof timelineColumns === "object";
 
   // Извлекаем парные равенства из условий JOIN
   const eqRegex = /\b([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\s*=\s*([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\b/g;
@@ -1393,22 +1515,24 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
     }
   }
 
-  // Находим ключевые колонки соединения базовой таблицы (fromTable)
-  const fromKeyCols = [];
-  for (const eq of equalities) {
-    if (eq.leftAlias === fromAlias.toLowerCase() && !fromKeyCols.includes(eq.leftCol)) {
-      fromKeyCols.push(eq.leftCol);
-    }
-    if (eq.rightAlias === fromAlias.toLowerCase() && !fromKeyCols.includes(eq.rightCol)) {
-      fromKeyCols.push(eq.rightCol);
-    }
-  }
+  const fromKeyCols = extractTimelineMasterKeyCols(plan, catalogData);
+  const keyColSet = new Set(fromKeyCols.map(k => k.toLowerCase()));
 
-  // Fallback: если ключ не распознан из условий равенства, берем первый id / *_id столбец
-  if (fromKeyCols.length === 0) {
-    const fromCols = getTableColumns(fromTable, catalogData);
-    const idCol = fromCols.find(c => c.toLowerCase().endsWith("_id") && !TECHNICAL_COLUMN_NAMES.has(c.toLowerCase())) || fromCols[0] || "id";
-    fromKeyCols.push(idCol);
+  // В режиме выбора конкретных полей определяем только активные таблицы (с полями, INNER JOIN и мосты)
+  let effectiveJoinPlan = joinPlan;
+  let skippedJoinTables = [];
+  let selectedColsByTable = null;
+
+  if (isCustomAttributeMode) {
+    selectedColsByTable = new Map();
+    for (const [k, cols] of Object.entries(timelineColumns)) {
+      if (Array.isArray(cols)) {
+        selectedColsByTable.set(k.toLowerCase(), cols.map(c => String(c)));
+      }
+    }
+    const neededKeys = resolveTimelineActiveTableKeys(plan, timelineColumns, catalogData);
+    effectiveJoinPlan = joinPlan.filter(j => neededKeys.has(getTableKey(j.table)));
+    skippedJoinTables = joinPlan.filter(j => !neededKeys.has(getTableKey(j.table)));
   }
 
   // Хелпер прямого сопоставления колонок ключа для присоединенной таблицы
@@ -1461,7 +1585,7 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
     planByKey.set(getTableKey(item.table), item);
   }
 
-  for (const j of joinPlan) {
+  for (const j of effectiveJoinPlan) {
     const jFull = formatTableReferenceForTarget(j.table, effectiveTargetDb);
     const directKeySelect = getDirectKeySelect(j.alias, j.table);
 
@@ -1531,6 +1655,191 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
   lines.push("    FROM timeline_intervals");
   lines.push("    WHERE valid_to IS NOT NULL");
   lines.push("      AND valid_from < valid_to");
+
+  const activeAliases = [fromAlias, ...effectiveJoinPlan.map(j => j.alias)];
+  const sourceSysExpr = activeAliases.length > 1
+    ? `COALESCE(${activeAliases.map(a => `${a}.source_system_id`).join(", ")})`
+    : `${fromAlias}.source_system_id`;
+  const isDeletedExpr = activeAliases.map(a => `COALESCE(${a}.is_deleted, false)`).join(" OR ");
+  const fromIntervalOn = fromKeyCols.map(k => `${fromAlias}.${k} = i.${k}`).join(" AND ");
+  const ghostFilter = activeAliases.map(a => `${a}.dwh_start_date IS NOT NULL`).join("\n   OR ");
+
+  if (isCustomAttributeMode) {
+    // === Ветка атрибутивного режима Timeline Slicing (выбор конкретных полей + Gaps & Islands) ===
+    lines.push("),");
+    lines.push("");
+
+    // Разрешаем список выбранных колонок с защитой от дубликатов и конфликтов имен
+    const seenOutNames = new Set(fromKeyCols.map(k => k.toLowerCase()));
+    [
+      "source_system_id", "is_active", "is_deleted", "dwh_start_date", "dwh_end_date", "etl_process_id",
+      "_tl_valid_from", "_tl_valid_to", "_tl_source_system_id", "_tl_is_deleted", "_tl_is_new_interval", "_tl_island_id"
+    ].forEach(c => seenOutNames.add(c.toLowerCase()));
+
+    const allocateOutCol = (alias, colName) => {
+      const low = colName.toLowerCase();
+      if (!seenOutNames.has(low)) {
+        seenOutNames.add(low);
+        return { outName: colName, selectExpr: `${alias}.${colName}` };
+      }
+      // При явном выборе одноименных полей из разных таблиц — присваиваем безопасный алиас alias_col
+      let candidate = `${alias}_${colName}`;
+      let suffix = 2;
+      while (seenOutNames.has(candidate.toLowerCase())) {
+        candidate = `${alias}_${colName}_${suffix++}`;
+      }
+      seenOutNames.add(candidate.toLowerCase());
+      return { outName: candidate, selectExpr: `${alias}.${colName} AS ${candidate}` };
+    };
+
+    const resolveSelectedCols = (tableObj, alias) => {
+      const tKey = getTableKey(tableObj);
+      const requested = selectedColsByTable.get(tKey) || [];
+      if (requested.length === 0) return [];
+      const catalogCols = getTableColumns(tableObj, catalogData);
+      const catalogLowerMap = new Map(catalogCols.map(c => [c.toLowerCase(), c]));
+      const seenReq = new Set();
+      const result = [];
+      for (const rawCol of requested) {
+        const low = String(rawCol).toLowerCase();
+        if (seenReq.has(low)) continue;
+        seenReq.add(low);
+        if (TECHNICAL_COLUMN_NAMES.has(low) || keyColSet.has(low)) continue;
+        const canonical = catalogCols.length > 0 ? catalogLowerMap.get(low) : String(rawCol);
+        if (canonical) {
+          result.push(allocateOutCol(alias, canonical));
+        }
+      }
+      return result;
+    };
+
+    const trackedCols = [
+      ...resolveSelectedCols(fromTable, fromAlias),
+      ...effectiveJoinPlan.flatMap(j => resolveSelectedCols(j.table, j.alias))
+    ];
+    const trackedOutNames = trackedCols.map(c => c.outName);
+    const statePartitionCols = [...fromKeyCols, ...trackedOutNames, "_tl_is_deleted"];
+
+    // 4. CTE raw_attribute_slices: сбор только выбранных полей на элементарных интервалах
+    lines.push("-- Отбор только выбранных полей на каждом элементарном интервале");
+    lines.push("raw_attribute_slices AS (");
+    lines.push("    SELECT");
+    fromKeyCols.forEach(k => lines.push(`        i.${k},`));
+    trackedCols.forEach(c => lines.push(`        ${c.selectExpr},`));
+    lines.push(`        ${sourceSysExpr} AS _tl_source_system_id,`);
+    lines.push(`        (${isDeletedExpr}) AS _tl_is_deleted,`);
+    lines.push("        i.valid_from AS _tl_valid_from,");
+    lines.push("        i.valid_to   AS _tl_valid_to");
+    lines.push("    FROM clean_intervals i");
+    lines.push(`    LEFT JOIN ${fromFull} ${fromAlias}`);
+    lines.push(`        ON ${fromIntervalOn}`);
+    lines.push(`       AND i.valid_from >= ${fromAlias}.dwh_start_date`);
+    lines.push(`       AND i.valid_from <  ${fromAlias}.dwh_end_date`);
+
+    for (const j of effectiveJoinPlan) {
+      const jFull = formatTableReferenceForTarget(j.table, effectiveTargetDb);
+      const jt = j.joinType === "INNER JOIN" ? "JOIN" : j.joinType;
+      lines.push(`    ${jt} ${jFull} ${j.alias}`);
+      lines.push(`        ON ${j.condition}`);
+      lines.push(`       AND i.valid_from >= ${j.alias}.dwh_start_date`);
+      lines.push(`       AND i.valid_from <  ${j.alias}.dwh_end_date`);
+    }
+
+    const ghostIndented = activeAliases.map(a => `${a}.dwh_start_date IS NOT NULL`).join("\n       OR ");
+    lines.push(`    WHERE (${ghostIndented})`);
+    lines.push("),");
+    lines.push("");
+
+    // 5. CTE dedup_slices: дедупликация одинаковых состояний внутри одного элементарного интервала
+    lines.push("-- Дедупликация одинаковых комбинаций полей внутри одного интервала");
+    lines.push("dedup_slices AS (");
+    lines.push("    SELECT");
+    fromKeyCols.forEach(k => lines.push(`        ${k},`));
+    trackedOutNames.forEach(c => lines.push(`        ${c},`));
+    lines.push("        (ARRAY_AGG(_tl_source_system_id) FILTER (WHERE _tl_source_system_id IS NOT NULL))[1] AS _tl_source_system_id,");
+    lines.push("        _tl_is_deleted,");
+    lines.push("        _tl_valid_from,");
+    lines.push("        _tl_valid_to");
+    lines.push("    FROM raw_attribute_slices");
+    lines.push("    GROUP BY");
+    const dedupGroupCols = [...fromKeyCols, ...trackedOutNames, "_tl_is_deleted", "_tl_valid_from", "_tl_valid_to"];
+    lines.push(dedupGroupCols.map(c => `        ${c}`).join(",\n"));
+    lines.push("),");
+    lines.push("");
+
+    // 6. CTE coalesce_flags & coalesce_islands: склейка смежных интервалов (Gaps & Islands)
+    lines.push("-- Поиск границ изменения выбранных полей и разрывов шкалы (Gaps & Islands)");
+    lines.push("coalesce_flags AS (");
+    lines.push("    SELECT");
+    lines.push("        *,");
+    lines.push("        CASE");
+    lines.push("            WHEN LAG(_tl_valid_to) OVER (");
+    lines.push(`                PARTITION BY ${statePartitionCols.join(", ")}`);
+    lines.push("                ORDER BY _tl_valid_from, _tl_valid_to");
+    lines.push("            ) IS DISTINCT FROM _tl_valid_from THEN 1");
+    lines.push("            ELSE 0");
+    lines.push("        END AS _tl_is_new_interval");
+    lines.push("    FROM dedup_slices");
+    lines.push("),");
+    lines.push("");
+
+    lines.push("coalesce_islands AS (");
+    lines.push("    SELECT");
+    lines.push("        *,");
+    lines.push("        SUM(_tl_is_new_interval) OVER (");
+    lines.push(`            PARTITION BY ${statePartitionCols.join(", ")}`);
+    lines.push("            ORDER BY _tl_valid_from, _tl_valid_to");
+    lines.push("        ) AS _tl_island_id");
+    lines.push("    FROM coalesce_flags");
+    lines.push(")");
+    lines.push("");
+
+    // 7. Финальный SELECT со схлопнутыми интервалами
+    lines.push("SELECT");
+    const outSelectParts = [];
+    outSelectParts.push("    -- Мастер-ключ сущности:");
+    fromKeyCols.forEach(k => outSelectParts.push(`    ${k},`));
+    outSelectParts.push("");
+    if (trackedOutNames.length > 0) {
+      outSelectParts.push("    -- Отслеживаемые поля:");
+      trackedOutNames.forEach(c => outSelectParts.push(`    ${c},`));
+      outSelectParts.push("");
+    }
+    outSelectParts.push("    -- Технические поля результирующего измерения (SCD Type 2):");
+    outSelectParts.push("    (ARRAY_AGG(_tl_source_system_id ORDER BY _tl_valid_from) FILTER (WHERE _tl_source_system_id IS NOT NULL))[1] AS source_system_id,");
+    outSelectParts.push("    (MAX(_tl_valid_to) >= '9999-12-31 23:59:59.999'::timestamp) AS is_active,");
+    outSelectParts.push("    _tl_is_deleted AS is_deleted,");
+    outSelectParts.push("    MIN(_tl_valid_from) AS dwh_start_date, -- Дата начала действия записи");
+    outSelectParts.push("    MAX(_tl_valid_to)   AS dwh_end_date,   -- Дата окончания действия записи");
+    outSelectParts.push("    uuid_generate_v5(uuid_nil(), 1::text) AS etl_process_id");
+
+    lines.push(outSelectParts.join("\n"));
+    lines.push("FROM coalesce_islands");
+    lines.push("GROUP BY");
+    const finalGroupCols = [...fromKeyCols, ...trackedOutNames, "_tl_is_deleted", "_tl_island_id"];
+    lines.push(finalGroupCols.map(c => `    ${c}`).join(",\n"));
+    lines.push(`ORDER BY ${[...fromKeyCols, "dwh_start_date"].join(", ")}`);
+    lines.push(";");
+
+    lines.push("");
+    lines.push("/* ----------------------------------------------------------------------------");
+    lines.push("Режим: Timeline Slicing (нарезка изменений выбранных полей, Gaps & Islands)");
+    if (trackedOutNames.length > 0) {
+      lines.push(`Отслеживаемые поля (${trackedOutNames.length}): ${trackedOutNames.join(", ")}`);
+    }
+    if (skippedJoinTables.length > 0) {
+      lines.push(`Неиспользуемые таблицы (пропущены, т.к. не выбраны поля и нет дочерних зависимостей): ${skippedJoinTables.map(s => `${s.table.table} (${s.alias})`).join(", ")}`);
+    }
+    lines.push("Использованные источники связей:");
+    for (const exp of explanations) {
+      lines.push(` * [${exp.left}] <-> [${exp.right}]: ${exp.source}`);
+    }
+    lines.push("---------------------------------------------------------------------------- */");
+
+    return lines.join("\n");
+  }
+
+  // === Классическая ветка Timeline Slicing (все поля таблиц без изменений) ===
   lines.push(")");
   lines.push("");
 
@@ -1579,12 +1888,8 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
   // 4.4. Технические поля результирующего измерения
   selectParts.push("");
   selectParts.push("    -- Технические поля результирующего измерения (SCD Type 2):");
-  const allAliases = [fromAlias, ...joinPlan.map(j => j.alias)];
-  const sourceSysExpr = allAliases.map(a => `${a}.source_system_id`).join(", ");
-  selectParts.push(`    COALESCE(${sourceSysExpr}) AS source_system_id,`);
+  selectParts.push(`    ${sourceSysExpr} AS source_system_id,`);
   selectParts.push("    (i.valid_to >= '9999-12-31 23:59:59.999'::timestamp) AS is_active,");
-
-  const isDeletedExpr = allAliases.map(a => `COALESCE(${a}.is_deleted, false)`).join(" OR ");
   selectParts.push(`    (${isDeletedExpr}) AS is_deleted,`);
   selectParts.push("    i.valid_from AS dwh_start_date, -- Дата начала действия записи");
   selectParts.push("    i.valid_to   AS dwh_end_date,   -- Дата окончания действия записи");
@@ -1597,7 +1902,6 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
   lines.push("FROM clean_intervals i");
 
   // Соединение базовой таблицы с интервалами
-  const fromIntervalOn = fromKeyCols.map(k => `${fromAlias}.${k} = i.${k}`).join(" AND ");
   lines.push(`LEFT JOIN ${fromFull} ${fromAlias}`);
   lines.push(`    ON ${fromIntervalOn}`);
   lines.push(`   AND i.valid_from >= ${fromAlias}.dwh_start_date`);
@@ -1614,7 +1918,6 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
   }
 
   // 6. Фильтр отсечения пустых интервалов-призраков (где не было ни одной активной записи)
-  const ghostFilter = allAliases.map(a => `${a}.dwh_start_date IS NOT NULL`).join("\n   OR ");
   lines.push(`WHERE (${ghostFilter})`);
 
   lines.push(";");
@@ -1647,7 +1950,8 @@ export function generateSqlTemplate(tables, options = {}) {
     defaultJoinType = "LEFT JOIN",
     userSelectedSources = null,
     userSelectedParents = null,
-    enableTimelineSlicing = false
+    enableTimelineSlicing = false,
+    timelineColumns = null
   } = options;
 
   if (!tables || tables.length === 0) {
@@ -1674,7 +1978,7 @@ export function generateSqlTemplate(tables, options = {}) {
 
   // Если включен режим Timeline Slicing и условия применимости соблюдены — генерируем хронологический шаблон
   if (enableTimelineSlicing && canApplyTimelineSlicing(tables, catalogData)) {
-    return generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalogData);
+    return generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalogData, timelineColumns);
   }
   const { fromTable, fromAlias, joinPlan, explanations } = plan;
 

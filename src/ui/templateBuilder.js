@@ -6,7 +6,17 @@ ROLE: UI-компонент «Генератор шаблонов витрин»
 DESIGN: Полностью реактивное разделение State -> Render -> Actions для простого расширения.
 */
 
-import { generateSqlTemplate, buildJoinPlan, buildHierarchyTree, getTableKey, canApplyTimelineSlicing } from "../utils/sqlJoinInference.js";
+import {
+  generateSqlTemplate,
+  buildJoinPlan,
+  buildHierarchyTree,
+  getTableKey,
+  canApplyTimelineSlicing,
+  getTableColumnObjects,
+  extractTimelineMasterKeyCols,
+  resolveTimelineActiveTableKeys,
+  TECHNICAL_COLUMN_NAMES
+} from "../utils/sqlJoinInference.js";
 import { copyText } from "../utils/helpers.js";
 import { renderTreeCards } from "./templateBuilderTreeCards.js";
 import { renderGraphView, drawGraphEdges } from "./templateBuilderGraphView.js";
@@ -24,6 +34,10 @@ export const templateBuilderState = {
   viewMode: "tree", // "tree" (Вариант 1: Древовидный список) | "graph" (Вариант 2: Граф соединений)
   defaultJoinType: "LEFT JOIN",
   enableTimelineSlicing: false, // Режим нарезки временных интервалов SCD2
+  timelineAttributeMode: "all", // "all" (все поля) | "selected" (только выбранные поля)
+  timelineSelectedColumns: {}, // Map<tableKey, Array<string>> - выбранные поля для нарезки
+  timelineColumnFilter: "", // Строка быстрого поиска полей в Timeline Slicing
+  timelineCollapsedTables: {}, // Map<tableKey, boolean> - свернутые секции таблиц в селекторе полей
   generatedSql: "",
   listeners: new Set(),
 
@@ -93,6 +107,8 @@ export function removeTableFromBuilder(tableKey) {
   );
   delete templateBuilderState.userSelectedSources[normKey];
   delete templateBuilderState.userSelectedParents[normKey];
+  delete templateBuilderState.timelineSelectedColumns[normKey];
+  delete templateBuilderState.timelineCollapsedTables[normKey];
 
   // Если у других таблиц удаляемая таблица была родителем, удаляем привязку
   for (const [k, p] of Object.entries(templateBuilderState.userSelectedParents)) {
@@ -111,7 +127,7 @@ export function removeTableFromBuilder(tableKey) {
     templateBuilderState.generatedSql = "";
     templateBuilderState.notify();
   } else if (templateBuilderState.generatedSql) {
-    generateTemplateSql();
+    generateTemplateSql({ scrollToResult: false });
   } else {
     templateBuilderState.notify();
   }
@@ -180,6 +196,146 @@ export function setTemplateViewMode(mode) {
 }
 
 /**
+ * Возвращает список выбираемых бизнес-колонок таблицы (без технических SCD2 полей и мастер-ключа).
+ */
+function getSelectableColumnsForTable(tableObj, masterKeySet, catalogData) {
+  return getTableColumnObjects(tableObj, catalogData).filter(c => {
+    const low = (c.name || "").toLowerCase();
+    return low && !TECHNICAL_COLUMN_NAMES.has(low) && !masterKeySet.has(low);
+  });
+}
+
+/**
+ * Подсчитывает количество выбранных отслеживаемых бизнес-полей across выбранных таблиц.
+ */
+function countSelectedBusinessColumns(selectedTables, catalogData) {
+  if (!selectedTables || selectedTables.length === 0) return 0;
+  const plan = buildJoinPlan(selectedTables, {
+    catalogData,
+    baseTableKey: templateBuilderState.baseTableKey,
+    defaultJoinType: templateBuilderState.defaultJoinType,
+    userSelectedSources: templateBuilderState.userSelectedSources,
+    userSelectedParents: templateBuilderState.userSelectedParents
+  });
+  const masterKeySet = new Set(extractTimelineMasterKeyCols(plan, catalogData).map(k => k.toLowerCase()));
+  let total = 0;
+  for (const t of selectedTables) {
+    const key = getTableKey(t);
+    const chosen = templateBuilderState.timelineSelectedColumns[key];
+    if (!Array.isArray(chosen) || chosen.length === 0) continue;
+    const validCols = new Set(getSelectableColumnsForTable(t, masterKeySet, catalogData).map(c => c.name.toLowerCase()));
+    for (const c of chosen) {
+      const low = String(c).toLowerCase();
+      if (validCols.size > 0 ? validCols.has(low) : (!TECHNICAL_COLUMN_NAMES.has(low) && !masterKeySet.has(low))) {
+        total++;
+      }
+    }
+  }
+  return total;
+}
+
+/**
+ * Переключает режим гранулярности Timeline Slicing: "all" (все поля) | "selected" (только выбранные поля).
+ */
+export function setTimelineAttributeMode(mode) {
+  if (mode !== "all" && mode !== "selected") return;
+  if (templateBuilderState.timelineAttributeMode === mode) return;
+  templateBuilderState.timelineAttributeMode = mode;
+
+  if (templateBuilderState.generatedSql) {
+    generateTemplateSql({ scrollToResult: false });
+  } else {
+    templateBuilderState.notify();
+  }
+}
+
+/**
+ * Переключает выбор отдельной колонки таблицы для Timeline Slicing.
+ */
+export function toggleTimelineColumn(tableKey, colName) {
+  if (!tableKey || !colName) return;
+  const normKey = tableKey.toLowerCase();
+  const current = templateBuilderState.timelineSelectedColumns[normKey] || [];
+  const lowTarget = colName.toLowerCase();
+  const existsIdx = current.findIndex(c => c.toLowerCase() === lowTarget);
+
+  if (existsIdx >= 0) {
+    const next = current.filter((_, idx) => idx !== existsIdx);
+    if (next.length > 0) {
+      templateBuilderState.timelineSelectedColumns[normKey] = next;
+    } else {
+      delete templateBuilderState.timelineSelectedColumns[normKey];
+    }
+  } else {
+    templateBuilderState.timelineSelectedColumns[normKey] = [...current, colName];
+  }
+
+  if (templateBuilderState.generatedSql && templateBuilderState.timelineAttributeMode === "selected") {
+    generateTemplateSql({ scrollToResult: false });
+  } else {
+    templateBuilderState.notify();
+  }
+}
+
+/**
+ * Выбирает все доступные (или отфильтрованные поиском) бизнес-поля таблицы.
+ */
+export function selectAllTimelineColumns(tableKey) {
+  if (!tableKey) return;
+  const normKey = tableKey.toLowerCase();
+  const tableObj = templateBuilderState.selectedTables.find(t => getTableKey(t) === normKey);
+  if (!tableObj) return;
+
+  const catalogData = window.catalogData || null;
+  const plan = buildJoinPlan(templateBuilderState.selectedTables, {
+    catalogData,
+    baseTableKey: templateBuilderState.baseTableKey,
+    defaultJoinType: templateBuilderState.defaultJoinType,
+    userSelectedSources: templateBuilderState.userSelectedSources,
+    userSelectedParents: templateBuilderState.userSelectedParents
+  });
+  const masterKeySet = new Set(extractTimelineMasterKeyCols(plan, catalogData).map(k => k.toLowerCase()));
+  const query = (templateBuilderState.timelineColumnFilter || "").trim().toLowerCase();
+
+  const matchingCols = getSelectableColumnsForTable(tableObj, masterKeySet, catalogData)
+    .filter(c => !query || c.name.toLowerCase().includes(query) || (c.description || "").toLowerCase().includes(query))
+    .map(c => c.name);
+
+  const existing = new Set((templateBuilderState.timelineSelectedColumns[normKey] || []).map(c => c.toLowerCase()));
+  const merged = [...(templateBuilderState.timelineSelectedColumns[normKey] || [])];
+  for (const name of matchingCols) {
+    if (!existing.has(name.toLowerCase())) {
+      merged.push(name);
+      existing.add(name.toLowerCase());
+    }
+  }
+
+  if (merged.length > 0) {
+    templateBuilderState.timelineSelectedColumns[normKey] = merged;
+  }
+
+  if (templateBuilderState.generatedSql && templateBuilderState.timelineAttributeMode === "selected") {
+    generateTemplateSql({ scrollToResult: false });
+  } else {
+    templateBuilderState.notify();
+  }
+}
+
+/**
+ * Сбрасывает все выбранные поля для указанной таблицы.
+ */
+export function clearTimelineColumns(tableKey) {
+  if (!tableKey) return;
+  delete templateBuilderState.timelineSelectedColumns[tableKey.toLowerCase()];
+
+  if (templateBuilderState.generatedSql && templateBuilderState.timelineAttributeMode === "selected") {
+    generateTemplateSql({ scrollToResult: false });
+  } else {
+    templateBuilderState.notify();
+  }
+}
+
+/**
  * Очищает список добавленных таблиц.
  */
 export function clearBuilderTables() {
@@ -188,6 +344,10 @@ export function clearBuilderTables() {
   templateBuilderState.userSelectedSources = {};
   templateBuilderState.userSelectedParents = {};
   templateBuilderState.enableTimelineSlicing = false;
+  templateBuilderState.timelineAttributeMode = "all";
+  templateBuilderState.timelineSelectedColumns = {};
+  templateBuilderState.timelineColumnFilter = "";
+  templateBuilderState.timelineCollapsedTables = {};
   templateBuilderState.generatedSql = "";
   templateBuilderState.notify();
 }
@@ -260,14 +420,33 @@ export function closeTimelineSlicingHelpModal() {
 
 /**
  * Запускает генерацию шаблона SQL.
+ * @param {object} [opts] { scrollToResult: boolean }
  */
-export function generateTemplateSql() {
+export function generateTemplateSql(opts = {}) {
+  const { scrollToResult = true } = opts || {};
+
   if (templateBuilderState.selectedTables.length === 0) {
     showToast("Добавьте хотя бы одну таблицу для генерации шаблона", "warning");
     return;
   }
 
   const catalogData = window.catalogData || null;
+  const isSelectedAttrMode = templateBuilderState.enableTimelineSlicing &&
+    canApplyTimelineSlicing(templateBuilderState.selectedTables, catalogData) &&
+    templateBuilderState.timelineAttributeMode === "selected";
+
+  if (isSelectedAttrMode) {
+    const selectedCount = countSelectedBusinessColumns(templateBuilderState.selectedTables, catalogData);
+    if (selectedCount === 0) {
+      if (scrollToResult) {
+        showToast("Отметьте хотя бы одно поле для нарезки изменений", "warning");
+      } else {
+        templateBuilderState.generatedSql = "";
+        templateBuilderState.notify();
+      }
+      return;
+    }
+  }
 
   const sql = generateSqlTemplate(templateBuilderState.selectedTables, {
     catalogData: catalogData,
@@ -275,19 +454,22 @@ export function generateTemplateSql() {
     defaultJoinType: templateBuilderState.defaultJoinType,
     userSelectedSources: templateBuilderState.userSelectedSources,
     userSelectedParents: templateBuilderState.userSelectedParents,
-    enableTimelineSlicing: templateBuilderState.enableTimelineSlicing
+    enableTimelineSlicing: templateBuilderState.enableTimelineSlicing,
+    timelineColumns: isSelectedAttrMode ? templateBuilderState.timelineSelectedColumns : null
   });
 
   templateBuilderState.generatedSql = sql;
   templateBuilderState.notify();
 
-  // Автоскролл к сгенерированному SQL
-  setTimeout(() => {
-    const previewEl = document.getElementById("tb-sql-preview");
-    if (previewEl) {
-      previewEl.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-  }, 50);
+  // Автоскролл к сгенерированному SQL только по явному действию
+  if (scrollToResult) {
+    setTimeout(() => {
+      const previewEl = document.getElementById("tb-sql-preview");
+      if (previewEl) {
+        previewEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    }, 50);
+  }
 }
 
 // ============================================================================
@@ -570,10 +752,296 @@ function renderOutput(container) {
 }
 
 function escapeHtml(str) {
+  if (typeof str !== "string") return str == null ? "" : String(str);
   return str
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
+function ensureTimelineAttrRoot(timelineGroup) {
+  let root = document.getElementById("tb-tl-attr-root");
+  if (!root && timelineGroup) {
+    root = document.createElement("div");
+    root.id = "tb-tl-attr-root";
+    root.className = "tb-tl-attr-root";
+    timelineGroup.appendChild(root);
+  }
+  if (root && !root.dataset.tlBound) {
+    root.dataset.tlBound = "1";
+
+    root.addEventListener("change", (e) => {
+      if (e.target && e.target.name === "tb-tl-attr-mode") {
+        setTimelineAttributeMode(e.target.value);
+      }
+    });
+
+    root.addEventListener("input", (e) => {
+      if (e.target && e.target.id === "tb-tl-attr-search") {
+        templateBuilderState.timelineColumnFilter = e.target.value || "";
+        const clearBtn = root.querySelector('[data-tl-action="clear-search"]');
+        if (clearBtn) {
+          clearBtn.classList.toggle("is-visible", templateBuilderState.timelineColumnFilter.length > 0);
+        }
+        renderTimelineAttributeList(root);
+      }
+    });
+
+    root.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-tl-action]");
+      if (!btn) return;
+      const action = btn.dataset.tlAction;
+      const tblKey = btn.dataset.tableKey;
+
+      if (action === "clear-search") {
+        templateBuilderState.timelineColumnFilter = "";
+        const searchInput = root.querySelector("#tb-tl-attr-search");
+        if (searchInput) {
+          searchInput.value = "";
+          searchInput.focus();
+        }
+        btn.classList.remove("is-visible");
+        renderTimelineAttributeList(root);
+      } else if (action === "toggle-col") {
+        toggleTimelineColumn(tblKey, btn.dataset.col);
+      } else if (action === "select-all-cols") {
+        e.stopPropagation();
+        selectAllTimelineColumns(tblKey);
+      } else if (action === "clear-table-cols") {
+        e.stopPropagation();
+        clearTimelineColumns(tblKey);
+      } else if (action === "toggle-collapse") {
+        if (!tblKey) return;
+        const normKey = tblKey.toLowerCase();
+        templateBuilderState.timelineCollapsedTables[normKey] = !templateBuilderState.timelineCollapsedTables[normKey];
+        renderTimelineAttributeList(root);
+      }
+    });
+  }
+  return root;
+}
+
+function renderTimelineAttributeList(root) {
+  if (!root) return;
+  const tablesContainer = root.querySelector("#tb-tl-attr-tables");
+  const summaryEl = root.querySelector("#tb-tl-attr-summary");
+  const modeCountEl = root.querySelector(".tb-tl-mode-count");
+  const catalogData = window.catalogData || null;
+  const totalSelected = countSelectedBusinessColumns(templateBuilderState.selectedTables, catalogData);
+
+  if (modeCountEl) {
+    modeCountEl.textContent = totalSelected > 0 ? `${totalSelected}` : "";
+    modeCountEl.classList.toggle("is-visible", totalSelected > 0);
+  }
+
+  if (summaryEl) {
+    if (totalSelected > 0) {
+      summaryEl.className = "tb-tl-attr-summary tb-tl-attr-summary--active";
+      summaryEl.textContent = `Отслеживается полей: ${totalSelected}`;
+    } else {
+      summaryEl.className = "tb-tl-attr-summary tb-tl-attr-summary--warn";
+      summaryEl.textContent = "Выберите хотя бы 1 поле";
+    }
+  }
+
+  if (!tablesContainer) return;
+
+  const prevScrollTop = tablesContainer.scrollTop;
+  const tables = templateBuilderState.selectedTables;
+  const plan = buildJoinPlan(tables, {
+    catalogData,
+    baseTableKey: templateBuilderState.baseTableKey,
+    defaultJoinType: templateBuilderState.defaultJoinType,
+    userSelectedSources: templateBuilderState.userSelectedSources,
+    userSelectedParents: templateBuilderState.userSelectedParents
+  });
+  const tree = buildHierarchyTree(plan.fromTable, plan.joinPlan, plan.aliasMap);
+  const fromKeyCols = extractTimelineMasterKeyCols(plan, catalogData);
+  const masterKeySet = new Set(fromKeyCols.map(k => k.toLowerCase()));
+  const activeTableKeys = resolveTimelineActiveTableKeys(plan, templateBuilderState.timelineSelectedColumns, catalogData);
+  const query = (templateBuilderState.timelineColumnFilter || "").trim().toLowerCase();
+
+  let html = "";
+  for (const node of tree.flatTreeList) {
+    const t = node.table;
+    const key = node.key;
+    const layer = (t.db || "dds").toLowerCase();
+    const isBase = node.isBase || key === plan.fromKey;
+    const isCollapsed = !!templateBuilderState.timelineCollapsedTables[key];
+
+    const selectableCols = getSelectableColumnsForTable(t, masterKeySet, catalogData);
+    const chosenList = templateBuilderState.timelineSelectedColumns[key] || [];
+    const chosenSet = new Set(chosenList.map(c => c.toLowerCase()));
+
+    const checkedCount = selectableCols.filter(c => chosenSet.has(c.name.toLowerCase())).length;
+    const isActiveInSql = activeTableKeys.has(key);
+
+    const filteredCols = selectableCols.filter(c => {
+      if (!query) return true;
+      return c.name.toLowerCase().includes(query) || (c.description || "").toLowerCase().includes(query);
+    });
+
+    let statusHtml = "";
+    if (checkedCount > 0) {
+      statusHtml = `<span class="tb-tl-tbl-status tb-tl-tbl-status--active">${checkedCount} выбр.</span>`;
+    } else if (!isBase && isActiveInSql) {
+      statusHtml = `<span class="tb-tl-tbl-status tb-tl-tbl-status--bridge" title="Промежуточная таблица-мост или INNER JOIN: участвует в соединении, поля в SELECT не выводятся">мост</span>`;
+    } else if (!isBase) {
+      statusHtml = `<span class="tb-tl-tbl-status tb-tl-tbl-status--idle" title="0 полей выбрано — эта таблица не дробит шкалу и не ограничивает срез">не влияет</span>`;
+    } else {
+      statusHtml = `<span class="tb-tl-tbl-status tb-tl-tbl-status--bridge" title="Базовая таблица FROM — поставляет мастер-ключ сущности">ключ FROM</span>`;
+    }
+
+    html += `
+      <div class="tb-tl-tbl-block ${isCollapsed ? 'is-collapsed' : ''}" data-table-key="${escapeHtml(key)}">
+        <div class="tb-tl-tbl-header">
+          <button type="button" class="tb-tl-tbl-toggle" data-tl-action="toggle-collapse" data-table-key="${escapeHtml(key)}" title="Свернуть или развернуть поля таблицы">
+            <span class="tb-tl-chevron">${isCollapsed ? '▸' : '▾'}</span>
+            <span class="tb-layer-badge tb-layer-badge--${escapeHtml(layer)}">${escapeHtml(layer.toUpperCase())}</span>
+            <span class="tb-tl-tbl-name">${escapeHtml(t.table)}</span>
+            ${node.alias ? `<span class="tb-alias-pill">${escapeHtml(node.alias)}</span>` : ''}
+            ${statusHtml}
+          </button>
+          <div class="tb-tl-tbl-actions">
+            <button type="button" class="tb-tl-mini-btn" data-tl-action="select-all-cols" data-table-key="${escapeHtml(key)}" title="Выбрать все поля${query ? ' (по фильтру)' : ''}">Все</button>
+            <button type="button" class="tb-tl-mini-btn" data-tl-action="clear-table-cols" data-table-key="${escapeHtml(key)}" title="Снять выбор с полей таблицы">Сброс</button>
+          </div>
+        </div>
+    `;
+
+    if (!isCollapsed) {
+      html += `<div class="tb-tl-attr-chips">`;
+      if (isBase && !query) {
+        for (const mk of fromKeyCols) {
+          html += `
+            <span class="tb-tl-col-chip tb-tl-col-chip--key" title="Мастер-ключ сущности: всегда включается автоматически из i.${escapeHtml(mk)}">
+              <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"></path>
+              </svg>
+              <span>${escapeHtml(mk)}</span>
+            </span>
+          `;
+        }
+      }
+
+      if (filteredCols.length > 0) {
+        for (const col of filteredCols) {
+          const isSelected = chosenSet.has(col.name.toLowerCase());
+          const tooltipParts = [];
+          if (col.type) tooltipParts.push(`[${col.type}]`);
+          if (col.description) tooltipParts.push(col.description);
+          else tooltipParts.push(col.name);
+
+          html += `
+            <button type="button"
+                    class="tb-tl-col-chip ${isSelected ? 'is-selected' : ''}"
+                    data-tl-action="toggle-col"
+                    data-table-key="${escapeHtml(key)}"
+                    data-col="${escapeHtml(col.name)}"
+                    title="${escapeHtml(tooltipParts.join(' '))}"
+                    aria-pressed="${isSelected ? 'true' : 'false'}">
+              <span class="tb-tl-chip-box" aria-hidden="true">${isSelected ? '✓' : ''}</span>
+              <span class="tb-tl-chip-name">${escapeHtml(col.name)}</span>
+            </button>
+          `;
+        }
+      } else if (selectableCols.length === 0) {
+        html += `<span class="tb-tl-empty-match">Нет дополнительных бизнес-полей</span>`;
+      } else {
+        html += `<span class="tb-tl-empty-match">Нет полей по фильтру «${escapeHtml(query)}»</span>`;
+      }
+
+      html += `</div>`;
+    }
+
+    html += `</div>`;
+  }
+
+  tablesContainer.innerHTML = html;
+  tablesContainer.scrollTop = prevScrollTop;
+}
+
+function renderTimelineAttributePanel(root) {
+  if (!root) return;
+  if (!templateBuilderState.enableTimelineSlicing) {
+    root.innerHTML = "";
+    root.dataset.mode = "";
+    root.classList.remove("is-open");
+    return;
+  }
+
+  root.classList.add("is-open");
+  const mode = templateBuilderState.timelineAttributeMode || "all";
+  const totalSelected = countSelectedBusinessColumns(templateBuilderState.selectedTables, window.catalogData);
+  const needsRebuild = root.dataset.mode !== mode || !root.querySelector(".tb-tl-mode-row");
+
+  if (needsRebuild) {
+    root.dataset.mode = mode;
+    const filterVal = escapeHtml(templateBuilderState.timelineColumnFilter || "");
+    const hasFilter = (templateBuilderState.timelineColumnFilter || "").length > 0;
+
+    let html = `
+      <div class="tb-tl-mode-row">
+        <span class="tb-tl-mode-label">Гранулярность нарезки:</span>
+        <div class="tb-tl-mode-toggle" role="radiogroup" aria-label="Режим полей для Timeline Slicing">
+          <label class="tb-tl-mode-pill ${mode === 'all' ? 'active' : ''}" title="Стандартный режим: выводить все поля таблиц и резать по всем версиям">
+            <input type="radio" name="tb-tl-attr-mode" value="all" ${mode === 'all' ? 'checked' : ''}>
+            <span>Все поля таблиц</span>
+          </label>
+          <label class="tb-tl-mode-pill ${mode === 'selected' ? 'active' : ''}" title="Нарезка и склейка интервалов строго по изменениям выбранных полей">
+            <input type="radio" name="tb-tl-attr-mode" value="selected" ${mode === 'selected' ? 'checked' : ''}>
+            <span>Только выбранные поля</span>
+            <span class="tb-tl-mode-count ${totalSelected > 0 ? 'is-visible' : ''}">${totalSelected > 0 ? totalSelected : ''}</span>
+          </label>
+        </div>
+      </div>
+    `;
+
+    if (mode === "selected") {
+      html += `
+        <div class="tb-tl-attr-body">
+          <div class="tb-tl-attr-toolbar">
+            <div class="tb-tl-attr-search-wrap">
+              <svg class="tb-tl-attr-search-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+              </svg>
+              <input type="text"
+                     id="tb-tl-attr-search"
+                     class="tb-tl-attr-search-input"
+                     placeholder="Поиск поля по имени или описанию..."
+                     value="${filterVal}"
+                     autocomplete="off">
+              <button type="button"
+                      class="tb-tl-attr-search-clear ${hasFilter ? 'is-visible' : ''}"
+                      data-tl-action="clear-search"
+                      title="Очистить поиск">✕</button>
+            </div>
+            <span id="tb-tl-attr-summary" class="tb-tl-attr-summary"></span>
+          </div>
+          <div id="tb-tl-attr-tables" class="tb-tl-attr-tables"></div>
+          <div class="tb-tl-attr-footer">
+            Мастер-ключ и поля истории (<code>dwh_start_date</code>, <code>dwh_end_date</code>, <code>is_active</code>, <code>is_deleted</code>, <code>source_system_id</code>) добавляются автоматически; смежные неизменные интервалы схлопываются (<code>Gaps &amp; Islands</code>).
+          </div>
+        </div>
+      `;
+    }
+
+    root.innerHTML = html;
+  } else {
+    root.querySelectorAll(".tb-tl-mode-pill").forEach(pill => {
+      const inp = pill.querySelector('input[type="radio"]');
+      if (inp) {
+        const isCur = inp.value === mode;
+        inp.checked = isCur;
+        pill.classList.toggle("active", isCur);
+      }
+    });
+  }
+
+  renderTimelineAttributeList(root);
 }
 
 function updateBuilderUI() {
@@ -599,18 +1067,20 @@ function updateBuilderUI() {
   const listContainer = document.getElementById("tb-tables-list");
   renderTableList(listContainer);
 
-  // Управление видимостью чек-бокса Timeline Slicing
+  // Управление видимостью чек-бокса Timeline Slicing и панели выбора полей
   const timelineGroup = document.getElementById("tb-timeline-group");
   const timelineCheckbox = document.getElementById("tb-timeline-checkbox");
   const canSlicing = canApplyTimelineSlicing(templateBuilderState.selectedTables, window.catalogData);
 
   if (timelineGroup) {
+    const tlAttrRoot = ensureTimelineAttrRoot(timelineGroup);
     if (canSlicing) {
       timelineGroup.style.display = "flex";
       timelineGroup.classList.add("tb-visible");
       if (timelineCheckbox) {
         timelineCheckbox.checked = !!templateBuilderState.enableTimelineSlicing;
       }
+      renderTimelineAttributePanel(tlAttrRoot);
     } else {
       timelineGroup.style.display = "none";
       timelineGroup.classList.remove("tb-visible");
@@ -618,6 +1088,7 @@ function updateBuilderUI() {
       if (timelineCheckbox) {
         timelineCheckbox.checked = false;
       }
+      renderTimelineAttributePanel(tlAttrRoot);
     }
   }
 
@@ -700,7 +1171,9 @@ export function initTemplateBuilder() {
     timelineCheckbox.addEventListener("change", (e) => {
       templateBuilderState.enableTimelineSlicing = e.target.checked;
       if (templateBuilderState.generatedSql) {
-        generateTemplateSql();
+        generateTemplateSql({ scrollToResult: false });
+      } else {
+        templateBuilderState.notify();
       }
     });
   }

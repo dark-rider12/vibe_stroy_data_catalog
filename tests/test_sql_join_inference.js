@@ -471,6 +471,103 @@ function runTest() {
     throw new Error("apd.account_property_group_id не должен дублироваться в финальном SELECT");
   }
 
+  // 15. Тест атрибутивного режима Timeline Slicing (выбор конкретных полей + Gaps & Islands + мост + отсечение лишних листьев)
+  const attrTables = [
+    { db: "dds", schema: "core", table: "account_detail" },
+    { db: "dds", schema: "core", table: "account_property_group_detail" },
+    { db: "dds", schema: "core", table: "account_property_detail" },
+    { db: "dds", schema: "core", table: "card_detail" }
+  ];
+  const attrSql = generateSqlTemplate(attrTables, {
+    catalogData,
+    enableTimelineSlicing: true,
+    timelineColumns: {
+      "dds.core.account_detail": ["account_status", "account_type"],
+      "dds.core.account_property_detail": ["property_value_txt"]
+    }
+  });
+
+  if (!attrSql.includes("raw_attribute_slices AS (") ||
+      !attrSql.includes("dedup_slices AS (") ||
+      !attrSql.includes("coalesce_flags AS (") ||
+      !attrSql.includes("coalesce_islands AS (")) {
+    throw new Error("В атрибутивном режиме должны генерироваться CTE raw_attribute_slices, dedup_slices, coalesce_flags, coalesce_islands");
+  }
+  if (!attrSql.includes("ARRAY_AGG(_tl_source_system_id ORDER BY _tl_valid_from)") || attrSql.includes("MAX(source_system_id)")) {
+    throw new Error("Для uuid поля source_system_id должна использоваться агрегация через ARRAY_AGG, а не MAX()");
+  }
+  if (!attrSql.includes("dds.core.account_property_group_detail")) {
+    throw new Error("Промежуточная таблица-мост account_property_group_detail обязана остаться в запросе для связи с account_property_detail");
+  }
+  if (attrSql.includes("FROM dds.core.card_detail") || attrSql.includes("LEFT JOIN dds.core.card_detail")) {
+    throw new Error("Неиспользуемая листовая LEFT JOIN таблица card_detail не должна дробить timeline_events и попадать в JOIN");
+  }
+
+  const finalAttrParts = attrSql.split("FROM coalesce_islands");
+  if (finalAttrParts.length < 2) {
+    throw new Error("Не найден финальный SELECT ... FROM coalesce_islands");
+  }
+  const lastSelAttr = finalAttrParts[0].lastIndexOf("\nSELECT\n");
+  const finalAttrSelect = finalAttrParts[0].slice(lastSelAttr + 8);
+  if (!finalAttrSelect.includes("account_status,") ||
+      !finalAttrSelect.includes("account_type,") ||
+      !finalAttrSelect.includes("property_value_txt,") ||
+      !finalAttrSelect.includes("account_id,")) {
+    throw new Error("Финальный SELECT обязан содержать мастер-ключ account_id и все выбранные поля");
+  }
+  if (finalAttrSelect.includes("balance_amt") ||
+      finalAttrSelect.includes("account_property_group_id") ||
+      finalAttrSelect.includes("card_number") ||
+      finalAttrSelect.includes("group_cd")) {
+    throw new Error("Финальный SELECT не должен содержать невыбранные поля и ключи мостовых таблиц");
+  }
+
+  // 16. Тест разрешения коллизии имен при выборе одноименных полей из разных таблиц и поля valid_from
+  const mockCollisionCatalog = {
+    dds: {
+      core: {
+        dim_client: {
+          columns: [
+            { name: "client_id", type: "bigint" },
+            { name: "status_cd", type: "text" },
+            { name: "valid_from", type: "date" },
+            { name: "dwh_start_date", type: "timestamp" },
+            { name: "dwh_end_date", type: "timestamp" }
+          ]
+        },
+        dim_account: {
+          columns: [
+            { name: "account_id", type: "bigint" },
+            { name: "client_id", type: "bigint" },
+            { name: "status_cd", type: "text" },
+            { name: "dwh_start_date", type: "timestamp" },
+            { name: "dwh_end_date", type: "timestamp" }
+          ]
+        }
+      }
+    }
+  };
+  const collisionSql = generateSqlTemplate(
+    [
+      { db: "dds", schema: "core", table: "dim_client" },
+      { db: "dds", schema: "core", table: "dim_account" }
+    ],
+    {
+      catalogData: mockCollisionCatalog,
+      enableTimelineSlicing: true,
+      timelineColumns: {
+        "dds.core.dim_client": ["status_cd", "valid_from"],
+        "dds.core.dim_account": ["status_cd"]
+      }
+    }
+  );
+  if (!collisionSql.includes("da.status_cd AS da_status_cd")) {
+    throw new Error("Повторно выбранная одноименная колонка из другой таблицы должна автоматически получать алиас da_status_cd");
+  }
+  if (!collisionSql.includes("PARTITION BY client_id, status_cd, valid_from, da_status_cd, _tl_is_deleted")) {
+    throw new Error("Бизнес-поле valid_from и алиас da_status_cd должны безопасно участвовать в PARTITION BY без конфликтов с _tl_valid_from");
+  }
+
   console.log("✓ Чистый SELECT формируется без CTAS и без шапки");
   console.log("✓ Таблицы из одной БД dds остаются локальными (без ext_*)");
   console.log("✓ Автоматический переход dds.core -> dm.ext_dds при кросс-базовом запросе (dm + dds)");
@@ -486,6 +583,7 @@ function runTest() {
   console.log("✓ Транзитивное связывание ключа в timeline_events через JOIN-цепочки работает корректно");
   console.log("✓ Двойной выбор связей (чистый ключ vs полное условие с фильтрами) работает корректно");
   console.log("✓ Сквозная дедупликация колонок в финальном SELECT (Timeline Slicing) предотвращает SQL Error 42701");
+  console.log("✓ Атрибутивный режим Timeline Slicing (выбор полей + Gaps & Islands + мосты + ARRAY_AGG uuid + коллизии) работает корректно");
   console.log("✓ ВСЕ ПРОВЕРКИ JOIN INFERENCE ПРОЙДЕНЫ УСПЕШНО");
   console.log("======================================================");
 }
