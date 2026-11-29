@@ -6,6 +6,7 @@ DESIGN: Полностью изолированный модуль. Может �
 */
 
 import { getTableKey } from "../utils/sqlJoinInference.js";
+import { renderTableFilterRow, attachTableFilterEvents } from "./tableFilterControl.js";
 
 /**
  * Экранирует HTML-спецсимволы.
@@ -57,12 +58,16 @@ export function renderTreeCards(container, params) {
     tables = [],
     plan = null,
     tree = null,
+    catalogData = null,
     state = {},
     onSetParent,
     onSetSource,
     onSetBase,
     onRemove,
-    onAddMissing
+    onAddMissing,
+    onToggleFilter,
+    onChangeFilter,
+    onClearFilter
   } = params;
 
   if (!tree || !tree.flatTreeList || tree.flatTreeList.length === 0) {
@@ -111,6 +116,17 @@ export function renderTreeCards(container, params) {
     }
 
     const currentParentKey = node.parentKey || (planItem?.joinedWith ? getTableKey(planItem.joinedWith) : "");
+    const filterVal = state?.userTableFilters?.[key] || "";
+    const hasFilter = filterVal.trim().length > 0;
+    const isFilterOpen = !!(state?.expandedFilterKeys?.[key]) || hasFilter;
+    const filterRowHtml = renderTableFilterRow({
+      key,
+      alias: node.alias,
+      table: t,
+      state,
+      catalogData,
+      compact: false
+    });
 
     html += `
       <div class="tb-tree-node ${isBase ? 'tb-tree-node--base' : ''} ${depth > 0 ? 'tb-tree-node--child' : ''}" 
@@ -135,6 +151,14 @@ export function renderTreeCards(container, params) {
               </div>
             </div>
             <div class="tb-table-card-right">
+              <button type="button" class="tb-btn-filter ${hasFilter ? 'has-filter' : (isFilterOpen ? 'active' : '')}" 
+                      data-action="toggle-filter" data-key="${escapeHtml(key)}"
+                      title="${hasFilter ? 'Условие WHERE активно — нажмите для скрытия/редактирования' : 'Добавить WHERE-фильтр на таблицу'}">
+                <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon>
+                </svg>
+                <span>Фильтр</span>
+              </button>
               <button type="button" class="tb-btn-base ${isBase ? 'active' : ''}" 
                       data-action="set-base" data-key="${escapeHtml(key)}"
                       title="${isBase ? 'Базовая таблица (FROM)' : 'Сделать базовой таблицей (FROM)'}">
@@ -148,6 +172,14 @@ export function renderTreeCards(container, params) {
             </div>
           </div>
     `;
+
+    if (isBase && filterRowHtml) {
+      html += `
+        <div class="tb-table-card-details tb-table-card-details--base-filter">
+          ${filterRowHtml}
+        </div>
+      `;
+    }
 
     // Для неприсоединённых / дочерних таблиц показываем выбор родителя и источника
     if (!isBase) {
@@ -227,6 +259,9 @@ export function renderTreeCards(container, params) {
         `;
       }
 
+      if (filterRowHtml) {
+        html += filterRowHtml;
+      }
       html += `</div>`; // .tb-table-card-details
     }
 
@@ -249,12 +284,15 @@ export function renderTreeCards(container, params) {
     onSetSource,
     onSetBase,
     onRemove,
-    onAddMissing
+    onAddMissing,
+    onToggleFilter,
+    onChangeFilter,
+    onClearFilter
   });
 }
 
 function attachTreeCardsEvents(container, callbacks) {
-  const { onSetParent, onSetSource, onSetBase, onRemove, onAddMissing } = callbacks;
+  const { onSetParent, onSetSource, onSetBase, onRemove, onAddMissing, onToggleFilter, onChangeFilter, onClearFilter } = callbacks;
 
   // Изменение родителя
   container.querySelectorAll(".tb-parent-select").forEach(sel => {
@@ -299,5 +337,8 @@ function attachTreeCardsEvents(container, callbacks) {
       if (onAddMissing) onAddMissing(db, schema, table);
     });
   });
+
+  // События WHERE-фильтров таблиц
+  attachTableFilterEvents(container, { onToggleFilter, onChangeFilter, onClearFilter });
 }
 

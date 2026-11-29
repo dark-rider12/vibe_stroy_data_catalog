@@ -31,6 +31,8 @@ export const templateBuilderState = {
   baseTableKey: null, // tableKey главной таблицы (FROM)
   userSelectedSources: {}, // Map<tableKey, sourceId> - пользовательский выбор источника связи
   userSelectedParents: {}, // Map<tableKey, parentTableKey> - пользовательский выбор родительской таблицы (ветвление JOIN)
+  userTableFilters: {}, // Map<tableKey, string> - пользовательские WHERE-фильтры на таблицы
+  expandedFilterKeys: {}, // Map<tableKey, boolean> - раскрытые строки фильтров в карточках
   viewMode: "tree", // "tree" (Вариант 1: Древовидный список) | "graph" (Вариант 2: Граф соединений)
   defaultJoinType: "LEFT JOIN",
   enableTimelineSlicing: false, // Режим нарезки временных интервалов SCD2
@@ -107,6 +109,8 @@ export function removeTableFromBuilder(tableKey) {
   );
   delete templateBuilderState.userSelectedSources[normKey];
   delete templateBuilderState.userSelectedParents[normKey];
+  delete templateBuilderState.userTableFilters[normKey];
+  delete templateBuilderState.expandedFilterKeys[normKey];
   delete templateBuilderState.timelineSelectedColumns[normKey];
   delete templateBuilderState.timelineCollapsedTables[normKey];
 
@@ -343,6 +347,8 @@ export function clearBuilderTables() {
   templateBuilderState.baseTableKey = null;
   templateBuilderState.userSelectedSources = {};
   templateBuilderState.userSelectedParents = {};
+  templateBuilderState.userTableFilters = {};
+  templateBuilderState.expandedFilterKeys = {};
   templateBuilderState.enableTimelineSlicing = false;
   templateBuilderState.timelineAttributeMode = "all";
   templateBuilderState.timelineSelectedColumns = {};
@@ -419,11 +425,86 @@ export function closeTimelineSlicingHelpModal() {
 }
 
 /**
+ * Переключает видимость строки WHERE-фильтра для указанной таблицы.
+ */
+export function toggleTableFilterBox(tableKey, forceState) {
+  if (!tableKey) return;
+  const normKey = tableKey.toLowerCase();
+  const next = typeof forceState === "boolean"
+    ? forceState
+    : !templateBuilderState.expandedFilterKeys[normKey];
+  templateBuilderState.expandedFilterKeys[normKey] = next;
+  templateBuilderState.notify();
+
+  if (next) {
+    requestAnimationFrame(() => {
+      const inputs = document.querySelectorAll(".tb-filter-input");
+      for (const inp of inputs) {
+        if ((inp.getAttribute("data-key") || "").toLowerCase() === normKey) {
+          inp.focus();
+          const len = inp.value.length;
+          if (typeof inp.setSelectionRange === "function") {
+            inp.setSelectionRange(len, len);
+          }
+          break;
+        }
+      }
+    });
+  }
+}
+
+/**
+ * Обновляет WHERE-фильтр для указанной таблицы.
+ */
+export function setTableFilter(tableKey, value, opts = {}) {
+  if (!tableKey) return;
+  const { liveInput = false } = opts || {};
+  const normKey = tableKey.toLowerCase();
+  const text = typeof value === "string" ? value : "";
+
+  if (text.trim().length > 0) {
+    templateBuilderState.userTableFilters[normKey] = text;
+  } else {
+    delete templateBuilderState.userTableFilters[normKey];
+  }
+
+  if (liveInput) {
+    // При вводе текста не перерисовываем карточки таблиц, чтобы сохранить фокус и курсор в input
+    if (templateBuilderState.generatedSql) {
+      generateTemplateSql({ scrollToResult: false, skipNotify: true });
+    }
+    return;
+  }
+
+  if (templateBuilderState.generatedSql) {
+    generateTemplateSql({ scrollToResult: false });
+  } else {
+    templateBuilderState.notify();
+  }
+}
+
+/**
+ * Очищает и сворачивает WHERE-фильтр для указанной таблицы.
+ */
+export function clearTableFilter(tableKey) {
+  if (!tableKey) return;
+  const normKey = tableKey.toLowerCase();
+  delete templateBuilderState.userTableFilters[normKey];
+  delete templateBuilderState.expandedFilterKeys[normKey];
+
+  if (templateBuilderState.generatedSql) {
+    generateTemplateSql({ scrollToResult: false });
+  } else {
+    templateBuilderState.notify();
+  }
+}
+
+/**
  * Запускает генерацию шаблона SQL.
- * @param {object} [opts] { scrollToResult: boolean }
+ * @param {object} [opts] { scrollToResult: boolean, skipNotify: boolean }
  */
 export function generateTemplateSql(opts = {}) {
-  const { scrollToResult = true } = opts || {};
+  const { scrollToResult = true, skipNotify = false } = opts || {};
 
   if (templateBuilderState.selectedTables.length === 0) {
     showToast("Добавьте хотя бы одну таблицу для генерации шаблона", "warning");
@@ -442,7 +523,11 @@ export function generateTemplateSql(opts = {}) {
         showToast("Отметьте хотя бы одно поле для нарезки изменений", "warning");
       } else {
         templateBuilderState.generatedSql = "";
-        templateBuilderState.notify();
+        if (skipNotify) {
+          renderOutput(document.getElementById("tb-result-container"));
+        } else {
+          templateBuilderState.notify();
+        }
       }
       return;
     }
@@ -455,11 +540,16 @@ export function generateTemplateSql(opts = {}) {
     userSelectedSources: templateBuilderState.userSelectedSources,
     userSelectedParents: templateBuilderState.userSelectedParents,
     enableTimelineSlicing: templateBuilderState.enableTimelineSlicing,
-    timelineColumns: isSelectedAttrMode ? templateBuilderState.timelineSelectedColumns : null
+    timelineColumns: isSelectedAttrMode ? templateBuilderState.timelineSelectedColumns : null,
+    userTableFilters: templateBuilderState.userTableFilters
   });
 
   templateBuilderState.generatedSql = sql;
-  templateBuilderState.notify();
+  if (skipNotify) {
+    renderOutput(document.getElementById("tb-result-container"));
+  } else {
+    templateBuilderState.notify();
+  }
 
   // Автоскролл к сгенерированному SQL только по явному действию
   if (scrollToResult) {
@@ -699,12 +789,16 @@ function renderTableList(container) {
         tables,
         plan,
         tree,
+        catalogData: window.catalogData || null,
         state: templateBuilderState,
         onSetParent: (childKey, parentKey) => setTableParent(childKey, parentKey),
         onSetSource: (tblKey, srcId) => setTableJoinSource(tblKey, srcId),
         onSetBase: (tblKey) => setBaseTable(tblKey),
         onRemove: (tblKey) => removeTableFromBuilder(tblKey),
-        onAddMissing: (db, schema, table) => addTableToBuilder({ db, schema, table })
+        onAddMissing: (db, schema, table) => addTableToBuilder({ db, schema, table }),
+        onToggleFilter: (tblKey) => toggleTableFilterBox(tblKey),
+        onChangeFilter: (tblKey, val, isLive) => setTableFilter(tblKey, val, { liveInput: isLive }),
+        onClearFilter: (tblKey) => clearTableFilter(tblKey)
       };
 
   // Делегируем отрисовку соответствующему изолированному модулю
@@ -1299,6 +1393,9 @@ window.clearBuilderTables = clearBuilderTables;
 window.setTableJoinSource = setTableJoinSource;
 window.setTemplateTableParent = setTableParent;
 window.setTemplateViewMode = setTemplateViewMode;
+window.toggleTableFilterBox = toggleTableFilterBox;
+window.setTableFilter = setTableFilter;
+window.clearTableFilter = clearTableFilter;
 window.addMissingTable = function (db, schema, table) {
   addTableToBuilder({ db, schema, table });
 };

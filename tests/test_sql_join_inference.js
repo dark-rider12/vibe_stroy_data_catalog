@@ -521,6 +521,9 @@ function runTest() {
       finalAttrSelect.includes("group_cd")) {
     throw new Error("Финальный SELECT не должен содержать невыбранные поля и ключи мостовых таблиц");
   }
+  if (/\bORDER\s+BY\s+account_id,\s*dwh_start_date/i.test(attrSql)) {
+    throw new Error("Финальный ORDER BY в конце атрибутивного Timeline Slicing не должен добавляться");
+  }
 
   // 16. Тест разрешения коллизии имен при выборе одноименных полей из разных таблиц и поля valid_from
   const mockCollisionCatalog = {
@@ -568,6 +571,51 @@ function runTest() {
     throw new Error("Бизнес-поле valid_from и алиас da_status_cd должны безопасно участвовать в PARTITION BY без конфликтов с _tl_valid_from");
   }
 
+  // 17. Тест пользовательских WHERE-фильтров на таблицы (filtered_<alias> CTE) в Timeline Slicing и обычном режиме
+  const filteredTables = [
+    { db: "dds", schema: "core", table: "account_detail" },
+    { db: "dds", schema: "core", table: "account_property_group_detail" },
+    { db: "dds", schema: "core", table: "account_property_detail" }
+  ];
+  const userFilters = {
+    "dds.core.account_detail": "WHERE account_type = 'DEPOSIT';",
+    "dds.core.account_property_detail": "apd.property_cd = 'VIP'"
+  };
+
+  // 17a. Timeline Slicing (с фильтром на FROM, дочернюю транзитивную apd и без лишнего WHERE/;)
+  const filteredTimelineSql = generateSqlTemplate(filteredTables, {
+    catalogData,
+    enableTimelineSlicing: true,
+    userTableFilters: userFilters
+  });
+
+  if (!filteredTimelineSql.includes("WITH filtered_ad AS (\n    SELECT *\n    FROM dds.core.account_detail ad\n    WHERE account_type = 'DEPOSIT'\n)") ||
+      !filteredTimelineSql.includes("filtered_apd AS (\n    SELECT *\n    FROM dds.core.account_property_detail apd\n    WHERE apd.property_cd = 'VIP'\n)")) {
+    throw new Error("В Timeline Slicing должны создаваться предфильтрующие CTE filtered_ad и filtered_apd с нормализованным WHERE");
+  }
+  if (!filteredTimelineSql.includes("FROM filtered_ad\n") ||
+      !filteredTimelineSql.includes("FROM filtered_apd apd\n    JOIN dds.core.account_property_group_detail apgd")) {
+    throw new Error("timeline_events (включая транзитивный JOIN для apd) должен читать из CTE filtered_ad и filtered_apd");
+  }
+  if (!filteredTimelineSql.includes("FROM clean_intervals i\nJOIN filtered_ad ad")) {
+    throw new Error("При фильтре на базовой FROM-таблице соединение с clean_intervals должно быть INNER JOIN (JOIN filtered_ad)");
+  }
+  if (!filteredTimelineSql.includes("LEFT JOIN filtered_apd apd")) {
+    throw new Error("Для дочерней LEFT JOIN таблицы должен сохраняться LEFT JOIN filtered_apd apd");
+  }
+
+  // 17b. Проверка совместимости фильтров с обычным (не-Timeline) режимом SELECT
+  const filteredNormalSql = generateSqlTemplate(filteredTables, {
+    catalogData,
+    enableTimelineSlicing: false,
+    userTableFilters: userFilters
+  });
+  if (!filteredNormalSql.includes("WITH filtered_ad AS") ||
+      !filteredNormalSql.includes("FROM filtered_ad ad") ||
+      !filteredNormalSql.includes("LEFT JOIN filtered_apd apd")) {
+    throw new Error("В обычном режиме SELECT фильтры таблиц также должны применяться через WITH filtered_<alias>");
+  }
+
   console.log("✓ Чистый SELECT формируется без CTAS и без шапки");
   console.log("✓ Таблицы из одной БД dds остаются локальными (без ext_*)");
   console.log("✓ Автоматический переход dds.core -> dm.ext_dds при кросс-базовом запросе (dm + dds)");
@@ -584,6 +632,7 @@ function runTest() {
   console.log("✓ Двойной выбор связей (чистый ключ vs полное условие с фильтрами) работает корректно");
   console.log("✓ Сквозная дедупликация колонок в финальном SELECT (Timeline Slicing) предотвращает SQL Error 42701");
   console.log("✓ Атрибутивный режим Timeline Slicing (выбор полей + Gaps & Islands + мосты + ARRAY_AGG uuid + коллизии) работает корректно");
+  console.log("✓ Пользовательские WHERE-фильтры таблиц (filtered_<alias> CTE) корректно работают в Timeline Slicing и обычном режиме");
   console.log("✓ ВСЕ ПРОВЕРКИ JOIN INFERENCE ПРОЙДЕНЫ УСПЕШНО");
   console.log("======================================================");
 }

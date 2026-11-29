@@ -1493,9 +1493,67 @@ export function resolveTimelineActiveTableKeys(plan, timelineColumns, catalogDat
 }
 
 /**
+ * Нормализует пользовательское условие фильтрации таблицы (убирает ведущий WHERE и хвостовую ;).
+ */
+export function normalizeTableFilterCondition(rawFilter) {
+  if (typeof rawFilter !== "string") return "";
+  const trimmed = rawFilter.trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/^WHERE\b\s*/i, "").replace(/;+\s*$/, "").trim();
+}
+
+/**
+ * Формирует предфильтрующие CTE (filtered_<alias>) для таблиц с пользовательскими WHERE-условиями.
+ */
+function buildTableFilterContext(tableEntries, userTableFilters, effectiveTargetDb) {
+  const filterMap = new Map();
+  const cteBlocks = [];
+
+  if (!userTableFilters || typeof userTableFilters !== "object") {
+    return {
+      filterMap,
+      cteBlocks,
+      getSourceRef: (tableObj) => formatTableReferenceForTarget(tableObj, effectiveTargetDb)
+    };
+  }
+
+  for (const entry of tableEntries) {
+    if (!entry || !entry.table) continue;
+    const tKey = getTableKey(entry.table);
+    if (filterMap.has(tKey)) continue;
+
+    const cond = normalizeTableFilterCondition(userTableFilters[tKey] || "");
+    if (!cond) continue;
+
+    const alias = entry.alias || "t";
+    const cteName = `filtered_${alias}`;
+    const baseRef = formatTableReferenceForTarget(entry.table, effectiveTargetDb);
+    const sqlLines = [
+      `${cteName} AS (`,
+      `    SELECT *`,
+      `    FROM ${baseRef} ${alias}`,
+      `    WHERE ${cond.includes("\n") ? cond.split(/\r?\n/).join("\n      ") : cond}`,
+      `)`
+    ];
+
+    filterMap.set(tKey, { cteName, cond, baseRef, alias, table: entry.table });
+    cteBlocks.push(sqlLines.join("\n"));
+  }
+
+  return {
+    filterMap,
+    cteBlocks,
+    getSourceRef: (tableObj) => {
+      const f = filterMap.get(getTableKey(tableObj));
+      return f ? f.cteName : formatTableReferenceForTarget(tableObj, effectiveTargetDb);
+    }
+  };
+}
+
+/**
  * Генерирует SQL-шаблон с нарезкой временных интервалов (Timeline Slicing) для SCD Type 2 таблиц.
  */
-function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalogData, timelineColumns = null) {
+function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalogData, timelineColumns = null, userTableFilters = null) {
   const { fromTable, fromAlias, joinPlan, explanations } = plan;
   const isCustomAttributeMode = timelineColumns !== null && typeof timelineColumns === "object";
 
@@ -1535,6 +1593,15 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
     skippedJoinTables = joinPlan.filter(j => !neededKeys.has(getTableKey(j.table)));
   }
 
+  // Строим контекст предфильтрующих CTE (filtered_<alias>) для активных таблиц
+  const { filterMap, cteBlocks: filterCteBlocks, getSourceRef } = buildTableFilterContext(
+    [{ table: fromTable, alias: fromAlias }, ...effectiveJoinPlan.map(j => ({ table: j.table, alias: j.alias }))],
+    userTableFilters,
+    effectiveTargetDb
+  );
+  const hasFromFilter = filterMap.has(getTableKey(fromTable));
+  const fromJoinKw = hasFromFilter ? "JOIN" : "LEFT JOIN";
+
   // Хелпер прямого сопоставления колонок ключа для присоединенной таблицы
   const getDirectKeySelect = (targetAlias, targetTable) => {
     const targetCols = getTableColumns(targetTable, catalogData).map(c => c.toLowerCase());
@@ -1568,11 +1635,19 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
 
   const lines = [];
 
-  // 1. CTE timeline_events: собираем все точки изменения дат (dwh_start_date и dwh_end_date)
-  lines.push("WITH timeline_events AS (");
+  // 0. Предфильтрующие CTE (если пользователь задал WHERE-фильтры на таблицы)
+  if (filterCteBlocks.length > 0) {
+    lines.push("-- Предварительная фильтрация таблиц по заданным условиям WHERE");
+    lines.push("WITH " + filterCteBlocks.join(",\n\n") + ",");
+    lines.push("");
+    lines.push("timeline_events AS (");
+  } else {
+    // 1. CTE timeline_events: собираем все точки изменения дат (dwh_start_date и dwh_end_date)
+    lines.push("WITH timeline_events AS (");
+  }
   const eventQueries = [];
 
-  const fromFull = formatTableReferenceForTarget(fromTable, effectiveTargetDb);
+  const fromFull = getSourceRef(fromTable);
   const fromKeySelect = fromKeyCols.join(", ");
   eventQueries.push(`    SELECT ${fromKeySelect}, dwh_start_date AS change_dt FROM ${fromFull}`);
   eventQueries.push(`    UNION`);
@@ -1586,7 +1661,7 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
   }
 
   for (const j of effectiveJoinPlan) {
-    const jFull = formatTableReferenceForTarget(j.table, effectiveTargetDb);
+    const jFull = getSourceRef(j.table);
     const directKeySelect = getDirectKeySelect(j.alias, j.table);
 
     if (directKeySelect) {
@@ -1606,7 +1681,7 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
         const parentNode = planByKey.get(parentKey);
         if (!parentNode) break;
 
-        const parentFull = formatTableReferenceForTarget(parentNode.table, effectiveTargetDb);
+        const parentFull = getSourceRef(parentNode.table);
         joinClauses.push(`    JOIN ${parentFull} ${parentNode.alias}\n        ON ${curr.condition}`);
 
         const parentDirectKey = getDirectKeySelect(parentNode.alias, parentNode.table);
@@ -1731,13 +1806,13 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
     lines.push("        i.valid_from AS _tl_valid_from,");
     lines.push("        i.valid_to   AS _tl_valid_to");
     lines.push("    FROM clean_intervals i");
-    lines.push(`    LEFT JOIN ${fromFull} ${fromAlias}`);
+    lines.push(`    ${fromJoinKw} ${fromFull} ${fromAlias}`);
     lines.push(`        ON ${fromIntervalOn}`);
     lines.push(`       AND i.valid_from >= ${fromAlias}.dwh_start_date`);
     lines.push(`       AND i.valid_from <  ${fromAlias}.dwh_end_date`);
 
     for (const j of effectiveJoinPlan) {
-      const jFull = formatTableReferenceForTarget(j.table, effectiveTargetDb);
+      const jFull = getSourceRef(j.table);
       const jt = j.joinType === "INNER JOIN" ? "JOIN" : j.joinType;
       lines.push(`    ${jt} ${jFull} ${j.alias}`);
       lines.push(`        ON ${j.condition}`);
@@ -1818,7 +1893,6 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
     lines.push("GROUP BY");
     const finalGroupCols = [...fromKeyCols, ...trackedOutNames, "_tl_is_deleted", "_tl_island_id"];
     lines.push(finalGroupCols.map(c => `    ${c}`).join(",\n"));
-    lines.push(`ORDER BY ${[...fromKeyCols, "dwh_start_date"].join(", ")}`);
     lines.push(";");
 
     lines.push("");
@@ -1829,6 +1903,12 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
     }
     if (skippedJoinTables.length > 0) {
       lines.push(`Неиспользуемые таблицы (пропущены, т.к. не выбраны поля и нет дочерних зависимостей): ${skippedJoinTables.map(s => `${s.table.table} (${s.alias})`).join(", ")}`);
+    }
+    if (filterMap.size > 0) {
+      lines.push("Примененные фильтры таблиц (WHERE):");
+      for (const f of filterMap.values()) {
+        lines.push(` * [${f.table.table} (${f.alias})]: ${f.cond}`);
+      }
     }
     lines.push("Использованные источники связей:");
     for (const exp of explanations) {
@@ -1902,14 +1982,14 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
   lines.push("FROM clean_intervals i");
 
   // Соединение базовой таблицы с интервалами
-  lines.push(`LEFT JOIN ${fromFull} ${fromAlias}`);
+  lines.push(`${fromJoinKw} ${fromFull} ${fromAlias}`);
   lines.push(`    ON ${fromIntervalOn}`);
   lines.push(`   AND i.valid_from >= ${fromAlias}.dwh_start_date`);
   lines.push(`   AND i.valid_from <  ${fromAlias}.dwh_end_date`);
 
   // Соединение каждой последующей таблицы
   for (const j of joinPlan) {
-    const jFull = formatTableReferenceForTarget(j.table, effectiveTargetDb);
+    const jFull = getSourceRef(j.table);
     const jt = j.joinType === "INNER JOIN" ? "JOIN" : j.joinType;
     lines.push(`${jt} ${jFull} ${j.alias}`);
     lines.push(`    ON ${j.condition}`);
@@ -1926,6 +2006,12 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
   lines.push("");
   lines.push("/* ----------------------------------------------------------------------------");
   lines.push("Режим: Timeline Slicing (хронологическое совмещение версий SCD Type 2)");
+  if (filterMap.size > 0) {
+    lines.push("Примененные фильтры таблиц (WHERE):");
+    for (const f of filterMap.values()) {
+      lines.push(` * [${f.table.table} (${f.alias})]: ${f.cond}`);
+    }
+  }
   lines.push("Использованные источники связей:");
   for (const exp of explanations) {
     lines.push(` * [${exp.left}] <-> [${exp.right}]: ${exp.source}`);
@@ -1951,7 +2037,8 @@ export function generateSqlTemplate(tables, options = {}) {
     userSelectedSources = null,
     userSelectedParents = null,
     enableTimelineSlicing = false,
-    timelineColumns = null
+    timelineColumns = null,
+    userTableFilters = null
   } = options;
 
   if (!tables || tables.length === 0) {
@@ -1978,11 +2065,22 @@ export function generateSqlTemplate(tables, options = {}) {
 
   // Если включен режим Timeline Slicing и условия применимости соблюдены — генерируем хронологический шаблон
   if (enableTimelineSlicing && canApplyTimelineSlicing(tables, catalogData)) {
-    return generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalogData, timelineColumns);
+    return generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalogData, timelineColumns, userTableFilters);
   }
   const { fromTable, fromAlias, joinPlan, explanations } = plan;
 
+  const { filterMap, cteBlocks, getSourceRef } = buildTableFilterContext(
+    [{ table: fromTable, alias: fromAlias }, ...joinPlan.map(j => ({ table: j.table, alias: j.alias }))],
+    userTableFilters,
+    effectiveTargetDb
+  );
+
   const lines = [];
+
+  if (cteBlocks.length > 0) {
+    lines.push("-- Предварительная фильтрация таблиц по заданным условиям WHERE");
+    lines.push("WITH " + cteBlocks.join(",\n\n"));
+  }
 
   // 1. Блок SELECT
   lines.push("SELECT");
@@ -1999,13 +2097,13 @@ export function generateSqlTemplate(tables, options = {}) {
 
   lines.push(selectLines.join("\n"));
 
-  // 2. Блок FROM с поддержкой внешних таблиц (ext_*)
-  const fromFullName = formatTableReferenceForTarget(fromTable, effectiveTargetDb);
+  // 2. Блок FROM с поддержкой внешних таблиц (ext_*) и предфильтрующих CTE
+  const fromFullName = getSourceRef(fromTable);
   lines.push(`FROM ${fromFullName} ${fromAlias}`);
 
-  // 3. Блоки JOIN с поддержкой внешних таблиц (ext_*)
+  // 3. Блоки JOIN с поддержкой внешних таблиц (ext_*) и предфильтрующих CTE
   for (const j of joinPlan) {
-    const fullTarget = formatTableReferenceForTarget(j.table, effectiveTargetDb);
+    const fullTarget = getSourceRef(j.table);
     const comment = j.sourceMart
       ? `/* Связь из ${j.sourceMart} */`
       : (j.note ? `/* ${j.note} */` : "");
@@ -2020,6 +2118,12 @@ export function generateSqlTemplate(tables, options = {}) {
   // 4. Пояснения в подвале скрипта
   lines.push("");
   lines.push("/* ----------------------------------------------------------------------------");
+  if (filterMap.size > 0) {
+    lines.push("Примененные фильтры таблиц (WHERE):");
+    for (const f of filterMap.values()) {
+      lines.push(` * [${f.table.table} (${f.alias})]: ${f.cond}`);
+    }
+  }
   lines.push("Использованные источники связей:");
   for (const exp of explanations) {
     lines.push(` * [${exp.left}] <-> [${exp.right}]: ${exp.source}`);

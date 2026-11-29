@@ -7,6 +7,7 @@ DESIGN: Полностью изолированный модуль. Может �
 */
 
 import { getTableKey } from "../utils/sqlJoinInference.js";
+import { renderTableFilterRow, attachTableFilterEvents } from "./tableFilterControl.js";
 
 /**
  * Экранирует HTML-спецсимволы.
@@ -50,7 +51,7 @@ function getDescendantKeys(nodeKey, nodesByKey) {
  * Рекурсивно генерирует HTML для поддерева узлов графа.
  */
 function renderGraphNodeBranch(node, context) {
-  const { nodesByKey, baseKey } = context;
+  const { nodesByKey, baseKey, state, catalogData } = context;
   const key = node.key;
   const isBase = node.isBase || key === baseKey;
   const t = node.table;
@@ -162,8 +163,29 @@ function renderGraphNodeBranch(node, context) {
             </button>
           </div>
         ` : ''}
+
+        ${renderTableFilterRow({ key, alias: node.alias, table: t, state, catalogData, compact: true }) || `
+          <button type="button" class="tb-graph-filter-trigger" data-action="toggle-filter" data-key="${escapeHtml(key)}" title="Добавить WHERE-фильтр на эту таблицу">
+            <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2">
+              <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon>
+            </svg>
+            <span>+ Фильтр (WHERE)</span>
+          </button>
+        `}
       </div>
     `;
+  } else {
+    const baseFilterHtml = renderTableFilterRow({ key, alias: node.alias, table: t, state, catalogData, compact: true });
+    html += baseFilterHtml
+      ? `<div class="tb-graph-card-body tb-graph-card-body--base-filter">${baseFilterHtml}</div>`
+      : `
+        <button type="button" class="tb-graph-filter-trigger tb-graph-filter-trigger--base" data-action="toggle-filter" data-key="${escapeHtml(key)}" title="Добавить WHERE-фильтр на базовую таблицу FROM">
+          <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2">
+            <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon>
+          </svg>
+          <span>+ Фильтр (WHERE)</span>
+        </button>
+      `;
   }
 
   html += `
@@ -197,12 +219,16 @@ export function renderGraphView(container, params) {
     tables = [],
     plan = null,
     tree = null,
+    catalogData = null,
     state = {},
     onSetParent,
     onSetSource,
     onSetBase,
     onRemove,
-    onAddMissing
+    onAddMissing,
+    onToggleFilter,
+    onChangeFilter,
+    onClearFilter
   } = params;
 
   if (!tree || !tree.root) {
@@ -238,7 +264,7 @@ export function renderGraphView(container, params) {
         </svg>
 
         <div class="tb-graph-tree-root">
-          ${renderGraphNodeBranch(root, { nodesByKey, baseKey })}
+          ${renderGraphNodeBranch(root, { nodesByKey, baseKey, state, catalogData })}
         </div>
       </div>
     </div>
@@ -252,7 +278,10 @@ export function renderGraphView(container, params) {
     onSetSource,
     onSetBase,
     onRemove,
-    onAddMissing
+    onAddMissing,
+    onToggleFilter,
+    onChangeFilter,
+    onClearFilter
   });
 
   // Запускаем отрисовку SVG-линий связей
@@ -260,7 +289,7 @@ export function renderGraphView(container, params) {
 }
 
 function attachGraphEvents(container, callbacks) {
-  const { onSetParent, onSetSource, onSetBase, onRemove, onAddMissing } = callbacks;
+  const { onSetParent, onSetSource, onSetBase, onRemove, onAddMissing, onToggleFilter, onChangeFilter, onClearFilter } = callbacks;
 
   container.querySelectorAll(".tb-graph-parent-select").forEach(sel => {
     sel.addEventListener("change", () => {
@@ -300,6 +329,8 @@ function attachGraphEvents(container, callbacks) {
       if (onAddMissing) onAddMissing(db, schema, table);
     });
   });
+
+  attachTableFilterEvents(container, { onToggleFilter, onChangeFilter, onClearFilter });
 }
 
 /**
