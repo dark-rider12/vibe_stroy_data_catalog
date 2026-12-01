@@ -6750,6 +6750,13 @@ body.sidebar-collapsed .tb-drawer-header {
     border-radius: 3px;
 }
 
+.tb-bridge-mart {
+    font-size: 10.5px;
+    color: #92400e;
+    font-family: 'JetBrains Mono', Consolas, monospace;
+    margin-left: 3px;
+}
+
 .tb-btn-add-missing {
     font-size: 10.5px;
     font-weight: 600;
@@ -8373,6 +8380,12 @@ body.tb-dragging-active {
     padding: 2px 0;
 }
 
+.tb-graph-bridge-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
 .tb-graph-missing-row {
     display: flex;
     align-items: center;
@@ -8382,6 +8395,11 @@ body.tb-dragging-active {
     background: #fffbeb;
     border: 1px solid #fef3c7;
     border-radius: 4px;
+}
+
+.tb-graph-missing-row--bridge {
+    flex-wrap: wrap;
+    border-left: 3px solid #f59e0b;
 }
 
 .tb-graph-missing-tag {

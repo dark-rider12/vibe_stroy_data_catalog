@@ -182,11 +182,81 @@ export function setTableParent(tableKey, parentKey) {
     delete templateBuilderState.userSelectedParents[normKey];
   }
 
+  // Сбрасываем выбранный bridge-маршрут при ручной смене родителя
+  if (templateBuilderState.userSelectedSources[normKey]?.startsWith("bridge:")) {
+    delete templateBuilderState.userSelectedSources[normKey];
+  }
+
   if (templateBuilderState.generatedSql) {
     generateTemplateSql();
   } else {
     templateBuilderState.notify();
   }
+}
+
+/**
+ * Добавляет промежуточную таблицу (или цепочку таблиц-мостов) и встраивает её
+ * между родительской (parentKey) и целевой дочерней таблицей (childKey):
+ * parentKey -> bridge_1 -> ... -> childKey.
+ * @param {object} params
+ */
+export function insertIntermediateTables({ parentKey, childKey, bridgeTables = [], sourceMart = null } = {}) {
+  if (!Array.isArray(bridgeTables) || bridgeTables.length === 0) return false;
+
+  const normParent = parentKey ? parentKey.toLowerCase() : null;
+  const normChild = childKey ? childKey.toLowerCase() : null;
+  const addedNames = [];
+
+  for (const bt of bridgeTables) {
+    if (!bt || !bt.table) continue;
+    const bKey = getTableKey(bt);
+    const exists = templateBuilderState.selectedTables.some(t => getTableKey(t) === bKey);
+    if (!exists) {
+      templateBuilderState.selectedTables.push({
+        db: bt.db || "dds",
+        schema: bt.schema || "core",
+        table: bt.table,
+        fullId: `${bt.db || "dds"}-${bt.schema || "core"}-${bt.table}`
+      });
+      addedNames.push(bt.table);
+    }
+  }
+
+  let prevKey = normParent;
+  for (const bt of bridgeTables) {
+    if (!bt || !bt.table) continue;
+    const bKey = getTableKey(bt);
+    if (prevKey && prevKey !== bKey && bKey !== templateBuilderState.baseTableKey) {
+      templateBuilderState.userSelectedParents[bKey] = prevKey;
+    }
+    if (sourceMart) {
+      templateBuilderState.userSelectedSources[bKey] = sourceMart;
+    }
+    prevKey = bKey;
+  }
+
+  if (normChild && prevKey && prevKey !== normChild && normChild !== templateBuilderState.baseTableKey) {
+    templateBuilderState.userSelectedParents[normChild] = prevKey;
+  }
+
+  if (normChild) {
+    if (sourceMart) {
+      templateBuilderState.userSelectedSources[normChild] = sourceMart;
+    } else if (templateBuilderState.userSelectedSources[normChild]?.startsWith("bridge:")) {
+      delete templateBuilderState.userSelectedSources[normChild];
+    }
+  }
+
+  const label = (addedNames.length > 0 ? addedNames : bridgeTables.map(b => b.table)).join(" → ");
+  showToast(`Промежуточная таблица ${label} добавлена между родителем и текущей таблицей`, "success");
+
+  if (templateBuilderState.generatedSql) {
+    generateTemplateSql();
+  } else {
+    templateBuilderState.notify();
+  }
+
+  return true;
 }
 
 /**
@@ -738,20 +808,20 @@ function renderTableList(container) {
     return;
   }
 
-    // Строим текущий план соединения и иерархическое дерево
-    const plan = buildJoinPlan(tables, {
-      catalogData: window.catalogData || null,
-      baseTableKey: templateBuilderState.baseTableKey,
-      defaultJoinType: templateBuilderState.defaultJoinType,
+  // Строим текущий план соединения и иерархическое дерево
+  const plan = buildJoinPlan(tables, {
+    catalogData: window.catalogData || null,
+    baseTableKey: templateBuilderState.baseTableKey,
+    defaultJoinType: templateBuilderState.defaultJoinType,
     userSelectedSources: templateBuilderState.userSelectedSources,
     userSelectedParents: templateBuilderState.userSelectedParents
   });
 
-    const tree = buildHierarchyTree(plan.fromTable, plan.joinPlan, plan.aliasMap);
-    const viewMode = templateBuilderState.viewMode || "tree";
+  const tree = buildHierarchyTree(plan.fromTable, plan.joinPlan, plan.aliasMap);
+  const viewMode = templateBuilderState.viewMode || "tree";
 
-    // Рендерим панель переключения режима и контейнер для содержимого
-    container.innerHTML = `
+  // Рендерим панель переключения режима и контейнер для содержимого
+  container.innerHTML = `
     <div class="tb-view-mode-bar">
       <span class="tb-view-mode-title">Вид структуры:</span>
       <div class="tb-view-mode-toggle" role="radiogroup" aria-label="Вид структуры соединений">
@@ -782,24 +852,36 @@ function renderTableList(container) {
     <div id="tb-view-content" class="tb-view-content"></div>
   `;
 
-      const viewContent = container.querySelector("#tb-view-content");
-      if (!viewContent) return;
+  const viewContent = container.querySelector("#tb-view-content");
+  if (!viewContent) return;
 
-      const callbacks = {
-        tables,
-        plan,
-        tree,
-        catalogData: window.catalogData || null,
-        state: templateBuilderState,
-        onSetParent: (childKey, parentKey) => setTableParent(childKey, parentKey),
-        onSetSource: (tblKey, srcId) => setTableJoinSource(tblKey, srcId),
-        onSetBase: (tblKey) => setBaseTable(tblKey),
-        onRemove: (tblKey) => removeTableFromBuilder(tblKey),
-        onAddMissing: (db, schema, table) => addTableToBuilder({ db, schema, table }),
-        onToggleFilter: (tblKey) => toggleTableFilterBox(tblKey),
-        onChangeFilter: (tblKey, val, isLive) => setTableFilter(tblKey, val, { liveInput: isLive }),
-        onClearFilter: (tblKey) => clearTableFilter(tblKey)
-      };
+  const callbacks = {
+    tables,
+    plan,
+    tree,
+    catalogData: window.catalogData || null,
+    state: templateBuilderState,
+    onSetParent: (childKey, parentKey) => setTableParent(childKey, parentKey),
+    onSetSource: (tblKey, srcId) => setTableJoinSource(tblKey, srcId),
+    onSetBase: (tblKey) => setBaseTable(tblKey),
+    onRemove: (tblKey) => removeTableFromBuilder(tblKey),
+    onAddMissing: (db, schema, table, meta) => {
+      if (meta?.parentKey && meta?.childKey) {
+        insertIntermediateTables({
+          parentKey: meta.parentKey,
+          childKey: meta.childKey,
+          bridgeTables: [{ db, schema, table }],
+          sourceMart: meta.sourceMart || null
+        });
+      } else {
+        addTableToBuilder({ db, schema, table });
+      }
+    },
+    onInsertBridge: (payload) => insertIntermediateTables(payload),
+    onToggleFilter: (tblKey) => toggleTableFilterBox(tblKey),
+    onChangeFilter: (tblKey, val, isLive) => setTableFilter(tblKey, val, { liveInput: isLive }),
+    onClearFilter: (tblKey) => clearTableFilter(tblKey)
+  };
 
   // Делегируем отрисовку соответствующему изолированному модулю
   if (viewMode === "graph") {

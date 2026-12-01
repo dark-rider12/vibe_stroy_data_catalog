@@ -65,6 +65,7 @@ export function renderTreeCards(container, params) {
     onSetBase,
     onRemove,
     onAddMissing,
+    onInsertBridge,
     onToggleFilter,
     onChangeFilter,
     onClearFilter
@@ -101,6 +102,8 @@ export function renderTreeCards(container, params) {
     const planItem = node.joinInfo;
     const sources = planItem?.availableSources || [];
     const missingTables = planItem?.missingTables || [];
+    const bridgeSuggestions = planItem?.bridgeSuggestions || [];
+    const activeBridge = planItem?.activeBridge || null;
     const depth = node.depth || 0;
     const indentPx = depth * 28;
 
@@ -198,13 +201,13 @@ export function renderTreeCards(container, params) {
             </label>
             <select class="tb-parent-select" data-key="${escapeHtml(key)}">
               ${eligibleParents.map(p => {
-                const isSelected = p.key === currentParentKey;
-                const pLayer = (p.table.db || "").toUpperCase();
-                const pFrom = p.isBase ? " (★ FROM)" : "";
-                return `<option value="${escapeHtml(p.key)}" ${isSelected ? 'selected' : ''}>
+        const isSelected = p.key === currentParentKey;
+        const pLayer = (p.table.db || "").toUpperCase();
+        const pFrom = p.isBase ? " (★ FROM)" : "";
+        return `<option value="${escapeHtml(p.key)}" ${isSelected ? 'selected' : ''}>
                   ${escapeHtml(p.table.table)} [${escapeHtml(pLayer)}]${pFrom} (${escapeHtml(p.alias)})
                 </option>`;
-              }).join("")}
+      }).join("")}
             </select>
           </div>
       `;
@@ -216,14 +219,14 @@ export function renderTreeCards(container, params) {
             <label class="tb-join-source-label" title="Источник скрипта и условие JOIN">Связь:</label>
             <select class="tb-join-source-select" data-key="${escapeHtml(key)}">
               ${sources.map(s => {
-                const optTitle = escapeHtml(s.rawCondition || s.label);
-                const optText = `${s.isDefault ? '★ ' : ''}${escapeHtml(s.label)} [${escapeHtml(s.statusTag)}]`;
-                return `<option value="${escapeHtml(s.id)}" ${s.isSelected ? 'selected' : ''} title="${optTitle}">${optText}</option>`;
-              }).join("")}
+          const optTitle = escapeHtml(s.rawCondition || s.label);
+          const optText = `${s.isDefault ? '★ ' : ''}${escapeHtml(s.label)} [${escapeHtml(s.statusTag)}]`;
+          return `<option value="${escapeHtml(s.id)}" ${s.isSelected ? 'selected' : ''} title="${optTitle}">${optText}</option>`;
+        }).join("")}
             </select>
           </div>
         `;
-      } else {
+      } else if (bridgeSuggestions.length === 0) {
         html += `
           <div class="tb-join-fallback-hint">
             <span>Прямая связь в витринах не найдена (TODO условие)</span>
@@ -231,9 +234,13 @@ export function renderTreeCards(container, params) {
         `;
       }
 
-      // Недостающие таблицы
-      if (missingTables.length > 0) {
-        html += `
+        // Промежуточные таблицы (при TODO с найденным мостом или при выборе bridge-источника)
+        if (bridgeSuggestions.length > 0) {
+          const bannerTitle = activeBridge
+            ? "Для выбранной связи требуется промежуточная таблица:"
+            : "Прямая связь не найдена — найдена связь через промежуточную таблицу:";
+
+          html += `
           <div class="tb-missing-table-banner">
             <div class="tb-missing-header">
               <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
@@ -241,7 +248,47 @@ export function renderTreeCards(container, params) {
                 <line x1="12" y1="9" x2="12" y2="13"></line>
                 <line x1="12" y1="17" x2="12.01" y2="17"></line>
               </svg>
-              <span>В условии используется таблица не из шаблона:</span>
+              <span>${bannerTitle}</span>
+            </div>
+            <div class="tb-missing-list">
+              ${bridgeSuggestions.map(b => {
+            const bridgeNames = b.bridgeTables.map(m => m.table).join(" → ");
+            const payloadJson = escapeHtml(JSON.stringify({
+              parentKey: currentParentKey,
+              childKey: key,
+              bridgeTables: b.bridgeTables.map(m => ({ db: m.db, schema: m.schema, table: m.table })),
+              sourceMart: b.sourceMart || null
+            }));
+            const martText = b.sourceMart
+              ? `из ${b.sourceMart}`
+              : (b.stepSources && b.stepSources.length > 0 ? `из ${b.stepSources[0]}` : "");
+            return `
+                  <div class="tb-missing-item">
+                    <span class="tb-missing-name" title="${escapeHtml(b.previewChain)}">
+                      <strong>${escapeHtml(bridgeNames)}</strong>
+                      ${martText ? `<span class="tb-bridge-mart">(${escapeHtml(martText)})</span>` : ""}
+                    </span>
+                    <button type="button" class="tb-btn-add-missing tb-btn-insert-bridge"
+                            data-bridge-payload="${payloadJson}"
+                            title="Вставить ${escapeHtml(bridgeNames)} между родителем и ${escapeHtml(t.table)}">
+                      + Добавить промежуточную таблицу
+                    </button>
+                  </div>
+                `;
+          }).join("")}
+            </div>
+          </div>
+        `;
+        } else if (missingTables.length > 0) {
+          html += `
+          <div class="tb-missing-table-banner">
+            <div class="tb-missing-header">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+                <line x1="12" y1="9" x2="12" y2="13"></line>
+                <line x1="12" y1="17" x2="12.01" y2="17"></line>
+              </svg>
+              <span>В условии используется промежуточная таблица:</span>
             </div>
             <div class="tb-missing-list">
               ${missingTables.map(m => `
@@ -249,96 +296,116 @@ export function renderTreeCards(container, params) {
                   <span class="tb-missing-name"><strong>${escapeHtml(m.table)}</strong> <code class="tb-missing-alias">${escapeHtml(m.alias)}.</code></span>
                   <button type="button" class="tb-btn-add-missing" 
                           data-db="${escapeHtml(m.db)}" data-schema="${escapeHtml(m.schema)}" data-table="${escapeHtml(m.table)}"
-                          title="Добавить ${escapeHtml(m.db)}.${escapeHtml(m.schema)}.${escapeHtml(m.table)} в шаблон">
-                    + Добавить в шаблон
+                          data-parent-key="${escapeHtml(currentParentKey)}" data-child-key="${escapeHtml(key)}"
+                          data-source-mart="${escapeHtml(planItem?.sourceMart || '')}"
+                          title="Вставить ${escapeHtml(m.db)}.${escapeHtml(m.schema)}.${escapeHtml(m.table)} между родителем и ${escapeHtml(t.table)}">
+                    + Добавить промежуточную таблицу
                   </button>
                 </div>
               `).join("")}
             </div>
           </div>
         `;
+        }
+
+        if (filterRowHtml) {
+          html += filterRowHtml;
+        }
+        html += `</div>`; // .tb-table-card-details
       }
 
-      if (filterRowHtml) {
-        html += filterRowHtml;
-      }
-      html += `</div>`; // .tb-table-card-details
-    }
-
-    html += `
+      html += `
         </div> <!-- .tb-table-card -->
       </div> <!-- .tb-tree-node -->
     `;
-  }
+    }
 
-  html += `
+    html += `
       </div> <!-- .tb-tree-cards-list -->
     </div> <!-- .tb-tree-cards-container -->
   `;
 
-  container.innerHTML = html;
+    container.innerHTML = html;
 
-  // Навешиваем обработчики событий
-  attachTreeCardsEvents(container, {
-    onSetParent,
-    onSetSource,
-    onSetBase,
-    onRemove,
-    onAddMissing,
-    onToggleFilter,
-    onChangeFilter,
-    onClearFilter
-  });
-}
-
-function attachTreeCardsEvents(container, callbacks) {
-  const { onSetParent, onSetSource, onSetBase, onRemove, onAddMissing, onToggleFilter, onChangeFilter, onClearFilter } = callbacks;
-
-  // Изменение родителя
-  container.querySelectorAll(".tb-parent-select").forEach(sel => {
-    sel.addEventListener("change", (e) => {
-      const key = sel.getAttribute("data-key");
-      const parentKey = sel.value;
-      if (onSetParent) onSetParent(key, parentKey);
+    // Навешиваем обработчики событий
+    attachTreeCardsEvents(container, {
+      onSetParent,
+      onSetSource,
+      onSetBase,
+      onRemove,
+      onAddMissing,
+      onInsertBridge,
+      onToggleFilter,
+      onChangeFilter,
+      onClearFilter
     });
-  });
+  }
 
-  // Изменение источника связи
-  container.querySelectorAll(".tb-join-source-select").forEach(sel => {
-    sel.addEventListener("change", (e) => {
-      const key = sel.getAttribute("data-key");
-      const sourceId = sel.value;
-      if (onSetSource) onSetSource(key, sourceId);
+  function attachTreeCardsEvents(container, callbacks) {
+    const { onSetParent, onSetSource, onSetBase, onRemove, onAddMissing, onInsertBridge, onToggleFilter, onChangeFilter, onClearFilter } = callbacks;
+
+    // Изменение родителя
+    container.querySelectorAll(".tb-parent-select").forEach(sel => {
+      sel.addEventListener("change", (e) => {
+        const key = sel.getAttribute("data-key");
+        const parentKey = sel.value;
+        if (onSetParent) onSetParent(key, parentKey);
+      });
     });
-  });
 
-  // Кнопка сделать FROM
-  container.querySelectorAll('button[data-action="set-base"]').forEach(btn => {
-    btn.addEventListener("click", (e) => {
-      const key = btn.getAttribute("data-key");
-      if (onSetBase) onSetBase(key);
+    // Изменение источника связи
+    container.querySelectorAll(".tb-join-source-select").forEach(sel => {
+      sel.addEventListener("change", (e) => {
+        const key = sel.getAttribute("data-key");
+        const sourceId = sel.value;
+        if (onSetSource) onSetSource(key, sourceId);
+      });
     });
-  });
 
-  // Кнопка удалить
-  container.querySelectorAll('button[data-action="remove-table"]').forEach(btn => {
-    btn.addEventListener("click", (e) => {
-      const key = btn.getAttribute("data-key");
-      if (onRemove) onRemove(key);
+    // Кнопка сделать FROM
+    container.querySelectorAll('button[data-action="set-base"]').forEach(btn => {
+      btn.addEventListener("click", (e) => {
+        const key = btn.getAttribute("data-key");
+        if (onSetBase) onSetBase(key);
+      });
     });
-  });
 
-  // Добавить недостающую таблицу
-  container.querySelectorAll(".tb-btn-add-missing").forEach(btn => {
-    btn.addEventListener("click", (e) => {
-      const db = btn.getAttribute("data-db");
-      const schema = btn.getAttribute("data-schema");
-      const table = btn.getAttribute("data-table");
-      if (onAddMissing) onAddMissing(db, schema, table);
+    // Кнопка удалить
+    container.querySelectorAll('button[data-action="remove-table"]').forEach(btn => {
+      btn.addEventListener("click", (e) => {
+        const key = btn.getAttribute("data-key");
+        if (onRemove) onRemove(key);
+      });
     });
-  });
 
-  // События WHERE-фильтров таблиц
-  attachTableFilterEvents(container, { onToggleFilter, onChangeFilter, onClearFilter });
-}
+      // Вставить промежуточную таблицу-мост между родителем и потомком
+      container.querySelectorAll(".tb-btn-insert-bridge").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const raw = btn.getAttribute("data-bridge-payload");
+          if (raw && onInsertBridge) {
+            try {
+              onInsertBridge(JSON.parse(raw));
+            } catch (e) {
+              console.error("Failed to parse bridge payload:", e);
+            }
+          }
+        });
+      });
+
+      // Добавить недостающую таблицу (как промежуточную)
+      container.querySelectorAll(".tb-btn-add-missing:not(.tb-btn-insert-bridge)").forEach(btn => {
+        btn.addEventListener("click", (e) => {
+          const db = btn.getAttribute("data-db");
+          const schema = btn.getAttribute("data-schema");
+          const table = btn.getAttribute("data-table");
+          const parentKey = btn.getAttribute("data-parent-key");
+          const childKey = btn.getAttribute("data-child-key");
+          const sourceMart = btn.getAttribute("data-source-mart") || null;
+          if (onAddMissing) onAddMissing(db, schema, table, { parentKey, childKey, sourceMart });
+        });
+      });
+
+      // События WHERE-фильтров таблиц
+      attachTableFilterEvents(container, { onToggleFilter, onChangeFilter, onClearFilter });
+    }
 
