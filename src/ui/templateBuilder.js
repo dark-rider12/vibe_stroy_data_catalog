@@ -55,21 +55,93 @@ export const templateBuilderState = {
   }
 };
 
+// Кеш узлов последнего построенного дерева для быстрой проверки циклов при Drag & Drop
+let latestTreeNodesByKey = new Map();
+
+/**
+ * Проверяет, является ли candidateParentKey самой таблицей nodeKey или её потомком.
+ */
+function isHierarchyDescendant(candidateParentKey, nodeKey) {
+  const cand = (candidateParentKey || "").toLowerCase();
+  const node = (nodeKey || "").toLowerCase();
+  if (!cand || !node) return false;
+  if (cand === node) return true;
+
+  if (latestTreeNodesByKey && latestTreeNodesByKey.has(node)) {
+    const visited = new Set([node]);
+    const queue = [latestTreeNodesByKey.get(node)];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      for (const child of (cur?.children || [])) {
+        if (child.key === cand) return true;
+        if (!visited.has(child.key)) {
+          visited.add(child.key);
+          queue.push(child);
+        }
+      }
+    }
+    return false;
+  }
+
+  // Fallback по словарю userSelectedParents (например, при вызовах без DOM-рендера)
+  let cur = cand;
+  const seen = new Set();
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const nextParent = templateBuilderState.userSelectedParents[cur]?.toLowerCase();
+    if (!nextParent) break;
+    if (nextParent === node) return true;
+    cur = nextParent;
+  }
+  return false;
+}
+
+/**
+ * Перепривязывает уже добавленную таблицу к выбранной карточке-родителю после Drag & Drop.
+ */
+function reassignTableParentViaDrop(nodeKey, tableName, targetParentKey) {
+  const normKey = (nodeKey || "").toLowerCase();
+  const normParent = (targetParentKey || "").toLowerCase();
+  if (!normKey || !normParent) return false;
+
+  if (normKey === templateBuilderState.baseTableKey) {
+    showToast("Базовая таблица (★ FROM) не может быть дочерней — выберите другую базовую таблицу", "warning");
+    return false;
+  }
+
+  if (isHierarchyDescendant(normParent, normKey)) {
+    showToast("Нельзя прикрепить таблицу к самой себе или к своему потомку", "warning");
+    return false;
+  }
+
+  const parentObj = templateBuilderState.selectedTables.find(t => getTableKey(t) === normParent);
+  const parentLabel = parentObj ? parentObj.table : normParent;
+
+  setTableParent(normKey, normParent);
+  showToast(`Связь таблицы ${tableName} прикреплена к ${parentLabel}`, "success");
+  return true;
+}
+
 // ============================================================================
 // ДЕЙСТВИЯ (Actions)
 // ============================================================================
 
 /**
- * Добавляет таблицу в конструктор.
+ * Добавляет таблицу в конструктор (при необходимости — сразу прикрепляя к parentKey).
  * @param {object} tableObj { db, schema, table }
- * @returns {boolean} true если добавлена, false если дубликат
+ * @param {object} [options] { parentKey?: string }
+ * @returns {boolean} true если добавлена/привязана, false при отмене
  */
-export function addTableToBuilder(tableObj) {
+export function addTableToBuilder(tableObj, options = {}) {
   if (!tableObj || !tableObj.table) return false;
 
   const key = getTableKey(tableObj);
+  const parentKey = options?.parentKey ? options.parentKey.toLowerCase() : null;
   const exists = templateBuilderState.selectedTables.some(t => getTableKey(t) === key);
   if (exists) {
+    if (parentKey) {
+      return reassignTableParentViaDrop(key, tableObj.table, parentKey);
+    }
     showToast(`Таблица ${tableObj.table} уже добавлена`, "warning");
     return false;
   }
@@ -82,11 +154,22 @@ export function addTableToBuilder(tableObj) {
   });
 
   // Если это первая таблица, делаем её базовой (FROM)
+  let attachedParentLabel = null;
   if (templateBuilderState.selectedTables.length === 1) {
     templateBuilderState.baseTableKey = key;
+  } else if (parentKey && parentKey !== key) {
+    const parentObj = templateBuilderState.selectedTables.find(t => getTableKey(t) === parentKey);
+    if (parentObj) {
+      templateBuilderState.userSelectedParents[key] = parentKey;
+      attachedParentLabel = parentObj.table;
+    }
   }
 
-  showToast(`Таблица ${tableObj.table} добавлена в шаблон`, "success");
+  if (attachedParentLabel) {
+    showToast(`Таблица ${tableObj.table} добавлена и прикреплена к ${attachedParentLabel}`, "success");
+  } else {
+    showToast(`Таблица ${tableObj.table} добавлена в шаблон`, "success");
+  }
 
   // Если SQL уже был сгенерирован, обновляем его
   if (templateBuilderState.generatedSql) {
@@ -455,6 +538,13 @@ export function toggleTemplateBuilder(forceState) {
 
   const drawer = document.getElementById("template-builder-drawer");
   const headerBtn = document.getElementById("tb-header-toggle-btn");
+  const edgeDropzone = document.getElementById("tb-edge-dropzone");
+
+  document.body.classList.toggle("tb-builder-open", next);
+  if (next && edgeDropzone) {
+    edgeDropzone.classList.remove("tb-edge-active", "tb-drag-hover");
+    edgeDropzone.style.left = "";
+  }
 
   if (drawer) {
     drawer.style.width = ""; // Сбрасываем возможные inline-стили ширины
@@ -680,7 +770,8 @@ function initDragAndDrop() {
 
   // 1. Делаем все ссылки таблиц в сайдбаре draggable
   sidebar.addEventListener("dragstart", (e) => {
-    const link = e.target.closest("a[href^='#']");
+    const targetEl = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
+    const link = targetEl?.closest("a[href^='#']");
     if (!link) return;
 
     const tableInfo = parseTableFromHref(link.getAttribute("href"));
@@ -707,7 +798,8 @@ function initDragAndDrop() {
   });
 
   sidebar.addEventListener("dragend", (e) => {
-    const link = e.target.closest("a[href^='#']");
+    const targetEl = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
+    const link = targetEl?.closest("a[href^='#']");
     if (link) link.classList.remove("tb-is-dragging");
     document.body.classList.remove("tb-dragging-active");
 
@@ -748,20 +840,112 @@ function initDragAndDrop() {
     });
   }
 
-  // 3. Обработчики для основной зоны сброса внутри шторки
+  // 3. Обработчики для основной зоны сброса и карточек графа внутри шторки
   if (drawer) {
+    let activeDropCard = null;
+    let draggingNodeKey = null;
+
+    const clearCardDropHighlight = () => {
+      if (activeDropCard) {
+        activeDropCard.classList.remove("tb-graph-card--drop-target", "tb-graph-card--drop-disabled");
+        activeDropCard = null;
+      }
+    };
+
+    const clearAllDragStates = () => {
+      clearCardDropHighlight();
+      const dz = document.getElementById("tb-dropzone");
+      if (dz) dz.classList.remove("drag-hover");
+      drawer.querySelectorAll(".tb-graph-card--dragging").forEach(el => {
+        el.classList.remove("tb-graph-card--dragging");
+      });
+      draggingNodeKey = null;
+      document.body.classList.remove("tb-dragging-active");
+    };
+
+    // Перетаскивание уже добавленной небазовой карточки графа за шапку на другую карточку
+    drawer.addEventListener("dragstart", (e) => {
+      const targetEl = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
+      const header = targetEl?.closest(".tb-graph-card-header[draggable='true']");
+      if (!header) return;
+
+      if (targetEl.closest("button, select, input, textarea, a")) {
+        e.preventDefault();
+        return;
+      }
+
+      const nodeKey = (header.getAttribute("data-drag-node-key") || "").toLowerCase();
+      if (!nodeKey || nodeKey === templateBuilderState.baseTableKey) {
+        e.preventDefault();
+        return;
+      }
+
+      draggingNodeKey = nodeKey;
+      e.dataTransfer.setData("application/x-tb-node-key", nodeKey);
+      e.dataTransfer.setData("text/plain", nodeKey);
+      e.dataTransfer.effectAllowed = "move";
+
+      const card = header.closest(".tb-graph-card");
+      if (card) card.classList.add("tb-graph-card--dragging");
+      document.body.classList.add("tb-dragging-active");
+    });
+
+    drawer.addEventListener("dragend", () => {
+      clearAllDragStates();
+    });
+
+    document.addEventListener("dragend", () => {
+      clearAllDragStates();
+    });
+
     drawer.addEventListener("dragover", (e) => {
-      const dropzone = e.target.closest("#tb-dropzone");
-      if (dropzone || drawer.classList.contains("open")) {
+      if (!drawer.classList.contains("open")) return;
+      const types = e.dataTransfer?.types ? Array.from(e.dataTransfer.types) : [];
+      const isInternalNodeDrag = !!draggingNodeKey || types.includes("application/x-tb-node-key");
+      const isExternalTableDrag = types.includes("application/json") || types.includes("text/plain");
+      if (!isInternalNodeDrag && !isExternalTableDrag) return;
+
+      const targetEl = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
+      const card = targetEl?.closest(".tb-graph-card[data-key]") || null;
+      const dz = document.getElementById("tb-dropzone");
+
+      if (card) {
+        const targetKey = (card.getAttribute("data-key") || "").toLowerCase();
+        const invalid = isInternalNodeDrag && draggingNodeKey
+          ? (draggingNodeKey === templateBuilderState.baseTableKey || isHierarchyDescendant(targetKey, draggingNodeKey))
+          : false;
+
+        if (activeDropCard && activeDropCard !== card) {
+          activeDropCard.classList.remove("tb-graph-card--drop-target", "tb-graph-card--drop-disabled");
+        }
+        activeDropCard = card;
+
+        if (invalid) {
+          card.classList.remove("tb-graph-card--drop-target");
+          card.classList.add("tb-graph-card--drop-disabled");
+          e.dataTransfer.dropEffect = "none";
+        } else {
+          e.preventDefault();
+          card.classList.remove("tb-graph-card--drop-disabled");
+          card.classList.add("tb-graph-card--drop-target");
+          e.dataTransfer.dropEffect = isInternalNodeDrag ? "move" : "copy";
+        }
+
+        if (dz) dz.classList.remove("drag-hover");
+        return;
+      }
+
+      clearCardDropHighlight();
+      if (!isInternalNodeDrag) {
         e.preventDefault();
         e.dataTransfer.dropEffect = "copy";
-        const dz = document.getElementById("tb-dropzone");
         if (dz) dz.classList.add("drag-hover");
       }
     });
 
     drawer.addEventListener("dragleave", (e) => {
       if (!drawer.contains(e.relatedTarget)) {
+        clearCardDropHighlight();
         const dz = document.getElementById("tb-dropzone");
         if (dz) dz.classList.remove("drag-hover");
       }
@@ -769,15 +953,26 @@ function initDragAndDrop() {
 
     drawer.addEventListener("drop", (e) => {
       e.preventDefault();
-      const dz = document.getElementById("tb-dropzone");
-      if (dz) dz.classList.remove("drag-hover");
-      document.body.classList.remove("tb-dragging-active");
-
+      const targetEl = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
+      const card = targetEl?.closest(".tb-graph-card[data-key]") || null;
+      const targetKey = card ? (card.getAttribute("data-key") || "").toLowerCase() : null;
+      const nodeKey = (e.dataTransfer.getData("application/x-tb-node-key") || draggingNodeKey || "").toLowerCase();
       const dataStr = e.dataTransfer.getData("application/json");
+
+      clearAllDragStates();
+
+      if (nodeKey) {
+        if (targetKey) {
+          const existingObj = templateBuilderState.selectedTables.find(t => getTableKey(t) === nodeKey);
+          reassignTableParentViaDrop(nodeKey, existingObj ? existingObj.table : nodeKey, targetKey);
+        }
+        return;
+      }
+
       if (dataStr) {
         try {
           const tableInfo = JSON.parse(dataStr);
-          addTableToBuilder(tableInfo);
+          addTableToBuilder(tableInfo, targetKey ? { parentKey: targetKey } : {});
         } catch (err) {
           console.error("Ошибка парсинга Drag&Drop данных:", err);
         }
@@ -795,6 +990,7 @@ function renderTableList(container) {
   const tables = templateBuilderState.selectedTables;
 
   if (tables.length === 0) {
+    latestTreeNodesByKey = new Map();
     container.innerHTML = `
       <div class="tb-empty-state">
         <svg class="tb-empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75">
@@ -818,6 +1014,7 @@ function renderTableList(container) {
   });
 
   const tree = buildHierarchyTree(plan.fromTable, plan.joinPlan, plan.aliasMap);
+  latestTreeNodesByKey = tree.nodesByKey || new Map();
   const viewMode = templateBuilderState.viewMode || "tree";
 
   // Рендерим панель переключения режима и контейнер для содержимого

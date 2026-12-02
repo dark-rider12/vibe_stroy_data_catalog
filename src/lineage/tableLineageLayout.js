@@ -16,6 +16,20 @@ import {
 import { logShift } from "./tableLineageDebug.js";
 
 /**
+ * Разворачивает цепочку виртуальных узлов (vnode-*) до реального узла-конца.
+ */
+function resolveRealEndpoint(node, direction, inEdgesMap, outEdgesMap) {
+  let cur = node;
+  let safety = 0;
+  while (cur && cur.startsWith("vnode-") && safety++ < 50) {
+    const e = ((direction === "up" ? inEdgesMap : outEdgesMap).get(cur) || [])[0];
+    if (!e) break;
+    cur = direction === "up" ? e.source : e.target;
+  }
+  return cur || node;
+}
+
+/**
  * Подсчитывает реальные степени узлов (прослеживая цепочки vnode до реальных узлов)
  */
 export function calculateNodeDegrees(nodesArray, edges, inEdgesMap, outEdgesMap) {
@@ -26,27 +40,14 @@ export function calculateNodeDegrees(nodesArray, edges, inEdgesMap, outEdgesMap)
     nodeOutDegree.set(n, 0);
   });
 
-  const getRealEndpoint = (node, direction) => {
-    let cur = node;
-    let safety = 0;
-    while (cur.startsWith("vnode-") && safety++ < 50) {
-      if (direction === "up") {
-        const e = (inEdgesMap.get(cur) || [])[0];
-        if (!e) break;
-        cur = e.source;
-      } else {
-        const e = (outEdgesMap.get(cur) || [])[0];
-        if (!e) break;
-        cur = e.target;
-      }
-    }
-    return cur;
-  };
-
   const realEdgePairs = new Set();
   edges.forEach((e) => {
-    const src = e.source.startsWith("vnode-") ? getRealEndpoint(e.source, "up") : e.source;
-    const tgt = e.target.startsWith("vnode-") ? getRealEndpoint(e.target, "down") : e.target;
+    const src = e.source.startsWith("vnode-")
+      ? resolveRealEndpoint(e.source, "up", inEdgesMap, outEdgesMap)
+      : e.source;
+    const tgt = e.target.startsWith("vnode-")
+      ? resolveRealEndpoint(e.target, "down", inEdgesMap, outEdgesMap)
+      : e.target;
     if (src.startsWith("vnode-") || tgt.startsWith("vnode-")) return;
     if (src === tgt) return;
     const key = `${src}|${tgt}`;
@@ -301,6 +302,27 @@ export function alignStraightTopIncomingEdges(
     const el = elFor(n);
     return el ? getLocalRect(el, canvas) : null;
   };
+  const centerY = (n) => {
+    const r = freshRect(n);
+    return r ? r.top + r.height / 2 : 0;
+  };
+  const sortEdgesBySide = (group, isOut) =>
+    [...group].sort((a, b) => {
+      const endA = isOut ? a.target : a.source;
+      const endB = isOut ? b.target : b.source;
+      const dir = isOut ? "down" : "up";
+      const realA = endA.startsWith("vnode-")
+        ? resolveRealEndpoint(endA, dir, inEdgesMap, outEdgesMap)
+        : endA;
+      const realB = endB.startsWith("vnode-")
+        ? resolveRealEndpoint(endB, dir, inEdgesMap, outEdgesMap)
+        : endB;
+      const diff = centerY(realA) - centerY(realB);
+      if (Math.abs(diff) > 0.1) return diff;
+      const localDiff = centerY(endA) - centerY(endB);
+      if (Math.abs(localDiff) > 0.1) return localDiff;
+      return `${a.source}->${a.target}`.localeCompare(`${b.source}->${b.target}`);
+    });
 
   const shiftedCards = new Set();
   for (let li = 1; li <= maxLayer; li++) {
@@ -312,13 +334,7 @@ export function alignStraightTopIncomingEdges(
       if (insAll.length === 0) continue;
       const tR = freshRect(node);
       if (!tR) continue;
-      const srcCenter = (n) => {
-        const r = freshRect(n);
-        return r ? r.top + r.height / 2 : 0;
-      };
-      const sortedIns = [...insAll].sort(
-        (a, b) => srcCenter(a.source) - srcCenter(b.source)
-      );
+      const sortedIns = sortEdgesBySide(insAll, false);
 
       const topE = sortedIns[0];
       if (!topE) continue;
@@ -342,14 +358,7 @@ export function alignStraightTopIncomingEdges(
       if (!sR) continue;
       const topPortY = getPortY(tR, { idx: topIdx, count: sortedIns.length }, false);
       const outs = outEdgesMap.get(S) || [];
-      const outsSorted = [...outs].sort((a, b) => {
-        const ra = freshRect(a.target);
-        const rb = freshRect(b.target);
-        return (
-          (ra ? ra.top + ra.height / 2 : 0) -
-          (rb ? rb.top + rb.height / 2 : 0)
-        );
-      });
+      const outsSorted = sortEdgesBySide(outs, true);
       let srcPortY;
       if (outsSorted.length <= 1) {
         srcPortY = sR.top + sR.height / 2;
@@ -378,8 +387,9 @@ export function alignStraightTopIncomingEdges(
 
       const srcHasParents = (inEdgesMap.get(S) || []).length > 0;
       if (outsSorted.length <= 1 && !srcHasParents) {
-        // Одиночный выход источника без родителей (Слой 0): пробуем сдвинуть source, fallback — target
-        let moved = false;
+        // Одиночный выход источника без родителей (Слой 0): пробуем сдвинуть source, fallback — target.
+        // Координаты рёбер не фиксируем до пересчёта итоговых rects и buildFinalPorts,
+        // чтобы fallback или каскадные flex-сдвиги не оторвали ребро от карточки.
         if (
           srcEl &&
           !shiftedCards.has(srcEl) &&
@@ -387,18 +397,13 @@ export function alignStraightTopIncomingEdges(
         ) {
           shiftedCards.add(srcEl);
           shiftedCards.add(tEl);
-          moved = true;
         } else if (
           !shiftedCards.has(tEl) &&
           shiftWithGap(tEl, -delta, 4, "Rule18:SingleOutTargetFallback")
         ) {
           shiftedCards.add(tEl);
           if (srcEl) shiftedCards.add(srcEl);
-          moved = true;
         }
-        // Фиксируем строгую горизонталь для верхнего входящего ребра одиночного источника
-        topE._forcedSY = topPortY;
-        topE._forcedEY = topPortY;
       } else {
         // Промежуточный узел (есть родители) или Fan-out:
         // Двигаем только цель (target), чтобы не ломать входящие связи источника
@@ -408,8 +413,6 @@ export function alignStraightTopIncomingEdges(
         ) {
           shiftedCards.add(tEl);
           if (srcEl) shiftedCards.add(srcEl);
-          topE._forcedSY = srcPortY;
-          topE._forcedEY = srcPortY;
         }
       }
     }

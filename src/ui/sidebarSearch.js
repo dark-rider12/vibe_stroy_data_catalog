@@ -215,7 +215,8 @@ export function initSidebarSearch() {
 
         const edgeDropzone = document.getElementById("tb-edge-dropzone");
         const sidebarEl = document.getElementById("sidebar");
-        if (edgeDropzone) {
+        const drawerEl = document.getElementById("template-builder-drawer");
+        if (edgeDropzone && (!drawerEl || !drawerEl.classList.contains("open"))) {
           if (sidebarEl) {
             const rect = sidebarEl.getBoundingClientRect();
             edgeDropzone.style.left = `${Math.max(0, rect.right)}px`;

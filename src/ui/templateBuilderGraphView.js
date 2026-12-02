@@ -83,11 +83,12 @@ function renderGraphNodeBranch(node, context) {
       <div class="tb-graph-node-wrapper">
         <div class="tb-graph-card ${isBase ? 'tb-graph-card--base' : ''}" 
              id="tb-gnode-${escapeHtml(key.replace(/[^a-zA-Z0-9_]/g, '_'))}"
-             data-key="${escapeHtml(key)}">
+             data-key="${escapeHtml(key)}"
+             data-table-name="${escapeHtml(t.table)}">
           
           ${!isBase ? `<div class="tb-graph-port tb-graph-port--top" title="Входное соединение (от родителя)"></div>` : ''}
 
-          <div class="tb-graph-card-header">
+          <div class="tb-graph-card-header" ${!isBase ? `draggable="true" data-drag-node-key="${escapeHtml(key)}" title="Потяните за шапку на другую карточку, чтобы перепривязать связь"` : ''}>
             <div class="tb-graph-card-meta">
               <div class="tb-graph-card-left">
                 <span class="tb-layer-badge tb-layer-badge--${escapeHtml(layer)}">${escapeHtml(layer.toUpperCase())}</span>
@@ -157,18 +158,18 @@ function renderGraphNodeBranch(node, context) {
         ${bridgeSuggestions.length > 0 ? `
           <div class="tb-graph-bridge-list">
             ${bridgeSuggestions.map(b => {
-    const bridgeNames = b.bridgeTables.map(m => m.table).join(" → ");
-    const payloadJson = escapeHtml(JSON.stringify({
-      parentKey: currentParentKey,
-      childKey: key,
-      bridgeTables: b.bridgeTables.map(m => ({ db: m.db, schema: m.schema, table: m.table })),
-      sourceMart: b.sourceMart || null
-    }));
-    const martText = b.sourceMart
-      ? `из ${b.sourceMart}`
-      : (b.stepSources && b.stepSources.length > 0 ? `из ${b.stepSources[0]}` : "");
-    const tagTitle = martText ? `${b.previewChain} (${martText})` : b.previewChain;
-    return `
+      const bridgeNames = b.bridgeTables.map(m => m.table).join(" → ");
+      const payloadJson = escapeHtml(JSON.stringify({
+        parentKey: currentParentKey,
+        childKey: key,
+        bridgeTables: b.bridgeTables.map(m => ({ db: m.db, schema: m.schema, table: m.table })),
+        sourceMart: b.sourceMart || null
+      }));
+      const martText = b.sourceMart
+        ? `из ${b.sourceMart}`
+        : (b.stepSources && b.stepSources.length > 0 ? `из ${b.stepSources[0]}` : "");
+      const tagTitle = martText ? `${b.previewChain} (${martText})` : b.previewChain;
+      return `
                 <div class="tb-graph-missing-row tb-graph-missing-row--bridge">
                   <span class="tb-graph-missing-tag" title="${escapeHtml(tagTitle)}">⚠️ Через: ${escapeHtml(bridgeNames)}</span>
                   <button type="button" class="tb-btn-add-missing tb-btn-add-missing--compact tb-btn-insert-bridge"
@@ -178,7 +179,7 @@ function renderGraphNodeBranch(node, context) {
                   </button>
                 </div>
               `;
-  }).join("")}
+    }).join("")}
           </div>
         ` : (missingTables.length > 0 ? `
           <div class="tb-graph-missing-row tb-graph-missing-row--bridge">
@@ -192,10 +193,9 @@ function renderGraphNodeBranch(node, context) {
             </button>
           </div>
         ` : '')
-}
+      }
 
-        ${
-  renderTableFilterRow({ key, alias: node.alias, table: t, state, catalogData, compact: true }) || `
+        ${renderTableFilterRow({ key, alias: node.alias, table: t, state, catalogData, compact: true }) || `
           <button type="button" class="tb-graph-filter-trigger" data-action="toggle-filter" data-key="${escapeHtml(key)}" title="Добавить WHERE-фильтр на эту таблицу">
             <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2">
               <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon>
@@ -203,38 +203,38 @@ function renderGraphNodeBranch(node, context) {
             <span>+ Фильтр (WHERE)</span>
           </button>
         `}
-      </div >
+      </div>
   `;
   } else {
     const baseFilterHtml = renderTableFilterRow({ key, alias: node.alias, table: t, state, catalogData, compact: true });
     html += baseFilterHtml
-      ? `< div class="tb-graph-card-body tb-graph-card-body--base-filter" > ${ baseFilterHtml }</div > `
+      ? `<div class="tb-graph-card-body tb-graph-card-body--base-filter">${baseFilterHtml}</div>`
       : `
-  < button type = "button" class="tb-graph-filter-trigger tb-graph-filter-trigger--base" data - action="toggle-filter" data - key="${escapeHtml(key)}" title = "Добавить WHERE-фильтр на базовую таблицу FROM" >
+        <button type="button" class="tb-graph-filter-trigger tb-graph-filter-trigger--base" data-action="toggle-filter" data-key="${escapeHtml(key)}" title="Добавить WHERE-фильтр на базовую таблицу FROM">
           <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2">
             <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"></polygon>
           </svg>
           <span>+ Фильтр (WHERE)</span>
-        </button >
-  `;
+        </button>
+      `;
   }
 
   html += `
-          ${ hasChildren ? `<div class="tb-graph-port tb-graph-port--bottom" title="Выходные соединения к дочерним таблицам"></div>` : '' }
-        </div > < !-- .tb - graph - card-- >
-      </div > < !-- .tb - graph - node - wrapper-- >
+          ${hasChildren ? `<div class="tb-graph-port tb-graph-port--bottom" title="Выходные соединения к дочерним таблицам"></div>` : ''}
+        </div> <!-- .tb-graph-card -->
+      </div> <!-- .tb-graph-node-wrapper -->
   `;
 
   // Рекурсивный рендер дочерних веток
   if (hasChildren) {
-    html += `< div class="tb-graph-children" > `;
+    html += `<div class="tb-graph-children">`;
     for (const child of node.children) {
       html += renderGraphNodeBranch(child, context);
     }
-    html += `</div > `;
+    html += `</div>`;
   }
 
-  html += `</div > < !-- .tb - graph - branch-- > `;
+  html += `</div> <!-- .tb-graph-branch -->`;
   return html;
 }
 
@@ -264,7 +264,7 @@ export function renderGraphView(container, params) {
   } = params;
 
   if (!tree || !tree.root) {
-    container.innerHTML = `< div class="tb-graph-empty" > Нет данных для отображения графа</div > `;
+    container.innerHTML = `<div class="tb-graph-empty">Нет данных для отображения графа</div>`;
     return;
   }
 
@@ -272,7 +272,7 @@ export function renderGraphView(container, params) {
   const baseKey = state.baseTableKey;
 
   let html = `
-  < div class="tb-graph-view-container" id = "tb-graph-view-container" >
+    <div class="tb-graph-view-container" id="tb-graph-view-container">
       <div class="tb-graph-header-hint">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
           <circle cx="18" cy="5" r="3"></circle>
@@ -281,7 +281,7 @@ export function renderGraphView(container, params) {
           <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
           <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
         </svg>
-        <span>Граф соединений: базовая таблица (FROM) расположена наверху, дочерние ветви — снизу. Связи соединяются кривыми линиями.</span>
+        <span>Граф соединений: перетащите таблицу из сайдбара на карточку (или карточку за шапку на другую), чтобы прикрепить связь к нужному узлу.</span>
       </div>
 
       <div class="tb-graph-viewport" id="tb-graph-viewport">
@@ -299,7 +299,7 @@ export function renderGraphView(container, params) {
           ${renderGraphNodeBranch(root, { nodesByKey, baseKey, state, catalogData })}
         </div>
       </div>
-    </div >
+    </div>
   `;
 
   container.innerHTML = html;
@@ -404,11 +404,11 @@ export function drawGraphEdges(container, tree) {
   for (const node of tree.flatTreeList) {
     if (node.isBase || !node.parentKey) continue;
 
-    const parentId = `tb - gnode - ${ node.parentKey.replace(/[^a-zA-Z0-9_]/g, '_') } `;
-    const childId = `tb - gnode - ${ node.key.replace(/[^a-zA-Z0-9_]/g, '_') } `;
+    const parentId = `tb-gnode-${node.parentKey.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+    const childId = `tb-gnode-${node.key.replace(/[^a-zA-Z0-9_]/g, '_')}`;
 
-    const parentEl = viewport.querySelector(`#${ parentId } `);
-    const childEl = viewport.querySelector(`#${ childId } `);
+    const parentEl = viewport.querySelector(`#${parentId}`);
+    const childEl = viewport.querySelector(`#${childId}`);
 
     if (!parentEl || !childEl) continue;
 
@@ -428,16 +428,16 @@ export function drawGraphEdges(container, tree) {
     const cp1Y = y1 + deltaY;
     const cp2Y = y2 - deltaY;
 
-    const d = `M ${ x1 } ${ y1 } C ${ x1 } ${ cp1Y }, ${ x2 } ${ cp2Y }, ${ x2 } ${ y2 } `;
+    const d = `M ${x1} ${y1} C ${x1} ${cp1Y}, ${x2} ${cp2Y}, ${x2} ${y2}`;
 
     edgesHtml += `
-  < path class="tb-graph-edge-path"
-d = "${d}"
-fill = "none"
-stroke = "#1a73e8"
-stroke - width="2.5"
-marker - end="url(#tb-graph-arrow)" />
-  `;
+      <path class="tb-graph-edge-path"
+            d="${d}"
+            fill="none"
+            stroke="#1a73e8"
+            stroke-width="2.5"
+            marker-end="url(#tb-graph-arrow)" />
+    `;
   }
 
   edgesGroup.innerHTML = edgesHtml;

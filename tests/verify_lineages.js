@@ -187,6 +187,7 @@ export async function testTableLineage(selectedNodeId, verbose = false) {
   let straightCount = 0;
   let microBends = [];
   let largeBends = [];
+  let detachedEdges = [];
 
   splitEdges.forEach((e) => {
     const p = finalPorts.get(e);
@@ -195,8 +196,29 @@ export async function testTableLineage(selectedNodeId, verbose = false) {
     const tR = rects[e.target];
     if (!sR || !tR) return;
 
-    const sY = getEdgeSY(e, sR, p.out, e.source.startsWith("vnode-"));
-    const eY = getEdgeEY(e, tR, p.in, e.target.startsWith("vnode-"));
+    const sIsVirtual = e.source.startsWith("vnode-");
+    const tIsVirtual = e.target.startsWith("vnode-");
+    const sY = getEdgeSY(e, sR, p.out, sIsVirtual);
+    const eY = getEdgeEY(e, tR, p.in, tIsVirtual);
+    const actualSY = getPortY(sR, p.out, sIsVirtual);
+    const actualEY = getPortY(tR, p.in, tIsVirtual);
+    if (!sIsVirtual && Math.abs(sY - actualSY) > 2) {
+      detachedEdges.push({
+        edge: `${e.source} -> ${e.target}`,
+        side: "source",
+        rendered: sY,
+        actual: actualSY,
+      });
+    }
+    if (!tIsVirtual && Math.abs(eY - actualEY) > 2) {
+      detachedEdges.push({
+        edge: `${e.source} -> ${e.target}`,
+        side: "target",
+        rendered: eY,
+        actual: actualEY,
+      });
+    }
+
     const delta = Math.round((eY - sY) * 10) / 10;
     const absDelta = Math.abs(delta);
 
@@ -217,12 +239,19 @@ export async function testTableLineage(selectedNodeId, verbose = false) {
       console.log(`   [ВНИМАНИЕ: МИКРОИЗЛОМ] ${b.edge} | sY=${b.sY} eY=${b.eY} Δ=${b.delta}px`)
     );
   }
+  console.log(`Оторванных от портов связей: ${detachedEdges.length}`);
+  if (detachedEdges.length > 0) {
+    detachedEdges.forEach((d) =>
+      console.log(`   [ОШИБКА: ОТРЫВ] ${d.edge} (${d.side}) | renderedY=${d.rendered} actualPortY=${d.actual}`)
+    );
+  }
   console.log(`Больших изгибов на другие уровни (|Δ| >= 15px): ${largeBends.length}`);
 
   return {
-    ok: microBends.length === 0,
+    ok: microBends.length === 0 && detachedEdges.length === 0,
     straightCount,
     microBends,
+    detachedEdges,
     largeBends,
   };
 }
@@ -240,18 +269,22 @@ async function run() {
         ];
 
   let totalMicroBends = 0;
+  let totalDetached = 0;
   for (const tableId of tablesToTest) {
     const res = await testTableLineage(tableId);
     totalMicroBends += (res.microBends || []).length;
+    totalDetached += (res.detachedEdges || []).length;
   }
 
   console.log(`\n======================================================`);
-  if (totalMicroBends === 0) {
-    console.log(`✓ ВСЕ ТЕСТЫ ПРОЙДЕНЫ УСПЕШНО: 0 МИКРОИЗЛОМОВ`);
+  if (totalMicroBends === 0 && totalDetached === 0) {
+    console.log(`✓ ВСЕ ТЕСТЫ ПРОЙДЕНЫ УСПЕШНО: 0 МИКРОИЗЛОМОВ, 0 ОТОРВАННЫХ РЁБЕР`);
     console.log(`======================================================\n`);
     process.exit(0);
   } else {
-    console.error(`✗ ОБНАРУЖЕНЫ ДЕФЕКТЫ ГЕОМЕТРИИ: ${totalMicroBends} МИКРОИЗЛОМОВ`);
+    console.error(
+      `✗ ОБНАРУЖЕНЫ ДЕФЕКТЫ ГЕОМЕТРИИ: ${totalMicroBends} МИКРОИЗЛОМОВ, ${totalDetached} ОТОРВАННЫХ РЁБЕР`
+    );
     console.log(`======================================================\n`);
     process.exit(1);
   }

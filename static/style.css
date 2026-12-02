@@ -6242,10 +6242,14 @@ path.ln-edge-line.ln-edge-stale {
     transition: opacity 0.22s ease, background-color 0.2s ease, border-color 0.2s ease, transform 0.2s ease;
 }
 
-.tb-edge-dropzone.tb-edge-active,
-body.tb-dragging-active .tb-edge-dropzone {
+.tb-edge-dropzone.tb-edge-active {
     opacity: 1;
     pointer-events: auto;
+}
+
+body.tb-builder-open .tb-edge-dropzone {
+    opacity: 0 !important;
+    pointer-events: none !important;
 }
 
 .tb-edge-dropzone.tb-drag-hover {
@@ -8215,6 +8219,51 @@ body.tb-dragging-active {
 .tb-graph-card--base {
     border: 2px solid var(--accent-blue);
     box-shadow: 0 3px 10px rgba(0, 85, 255, 0.18);
+}
+
+.tb-graph-card--dragging {
+    opacity: 0.55;
+    transform: scale(0.98);
+}
+
+.tb-graph-card--drop-target {
+    border: 2px dashed var(--accent-blue);
+    background: rgba(0, 85, 255, 0.04);
+    box-shadow: 0 0 0 4px rgba(0, 85, 255, 0.16), 0 8px 20px rgba(0, 85, 255, 0.18);
+    transform: translateY(-2px);
+    z-index: 5;
+}
+
+.tb-graph-card--drop-target::after {
+    content: "Прикрепить к этой таблице";
+    position: absolute;
+    left: 50%;
+    bottom: -13px;
+    transform: translateX(-50%);
+    background: var(--accent-blue);
+    color: var(--white);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 10px;
+    border-radius: 999px;
+    white-space: nowrap;
+    box-shadow: 0 2px 6px rgba(0, 85, 255, 0.3);
+    pointer-events: none;
+    z-index: 6;
+}
+
+.tb-graph-card--drop-disabled {
+    opacity: 0.48;
+    border-color: var(--border);
+    cursor: not-allowed;
+}
+
+.tb-graph-card-header[draggable="true"] {
+    cursor: grab;
+}
+
+.tb-graph-card-header[draggable="true"]:active {
+    cursor: grabbing;
 }
 
 .tb-graph-port {

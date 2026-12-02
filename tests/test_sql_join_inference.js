@@ -903,6 +903,32 @@ function runTest() {
             throw new Error("Парсер обязан извлекать связи из вложенных подзапросов CTE (dm.core.unified_client_directory)");
           }
 
+          // 21. При явной привязке (userSelectedParents) к таблице без прямых связей и общих ключей НЕ должен синтезироваться фейковый ключ
+          const manualNoMatchPlan = buildJoinPlan(
+            [
+              { db: "dm", schema: "core", table: "account_activity" },
+              { db: "dm", schema: "core", table: "card_risk_analysis" },
+              { db: "dm", schema: "core", table: "collateral_risk_analysis" }
+            ],
+            {
+              catalogData,
+              baseTableKey: "dm.core.account_activity",
+              userSelectedParents: {
+                "dm.core.collateral_risk_analysis": "dm.core.card_risk_analysis"
+              }
+            }
+          );
+          const cra2Join = manualNoMatchPlan.joinPlan.find(j => j.table.table === "collateral_risk_analysis");
+          if (!cra2Join || cra2Join.parentTableKey !== "dm.core.card_risk_analysis") {
+            throw new Error("collateral_risk_analysis должна оставаться прикреплённой к выбранному родителю card_risk_analysis");
+          }
+          if (!cra2Join.condition.includes("/* TODO: укажите условие соединения с")) {
+            throw new Error(`При отсутствии связи с выбранным родителем должен выводиться честный TODO вместо вымышленного ключа! Получено: ${cra2Join.condition}`);
+          }
+          if (cra2Join.condition.includes("card_risk_analysis_id") || cra2Join.condition.includes("collateral_risk_analysis_id")) {
+            throw new Error(`Не должен синтезироваться несуществующий ключ! Получено: ${cra2Join.condition}`);
+          }
+
           console.log("✓ Чистый SELECT формируется без CTAS и без шапки");
           console.log("✓ Таблицы из одной БД dds остаются локальными (без ext_*)");
           console.log("✓ Автоматический переход dds.core -> dm.ext_dds при кросс-базовом запросе (dm + dds)");
