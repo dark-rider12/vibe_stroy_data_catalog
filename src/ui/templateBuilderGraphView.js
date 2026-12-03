@@ -9,6 +9,36 @@ DESIGN: Полностью изолированный модуль. Может �
 import { getTableKey } from "../utils/sqlJoinInference.js";
 import { renderTableFilterRow, attachTableFilterEvents } from "./tableFilterControl.js";
 
+const GRAPH_TOOL_ICONS = {
+  zoomOut: `<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg>`,
+  zoomIn: `<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>`,
+  fit: `<svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 15v6h-6M3 9V3h6"/></svg>`,
+};
+
+let activeGraphPanCleanup = null;
+
+/**
+ * Возвращает координаты и размеры элемента относительно root в неискажённой системе (до CSS transform).
+ */
+export function getLocalRect(el, root) {
+  let x = el.offsetLeft || 0;
+  let y = el.offsetTop || 0;
+  let p = el.offsetParent;
+  while (p && p !== root && (!root || typeof root.contains !== "function" || root.contains(p))) {
+    x += p.offsetLeft || 0;
+    y += p.offsetTop || 0;
+    p = p.offsetParent;
+  }
+  return {
+    left: x,
+    top: y,
+    width: el.offsetWidth || 0,
+    height: el.offsetHeight || 0,
+    right: x + (el.offsetWidth || 0),
+    bottom: y + (el.offsetHeight || 0),
+  };
+}
+
 /**
  * Экранирует HTML-спецсимволы.
  */
@@ -252,6 +282,7 @@ export function renderGraphView(container, params) {
     tree = null,
     catalogData = null,
     state = {},
+    viewTransform = state.graphViewTransform || { scale: 1, tx: 0, ty: 0, initialized: false },
     onSetParent,
     onSetSource,
     onSetBase,
@@ -264,6 +295,10 @@ export function renderGraphView(container, params) {
   } = params;
 
   if (!tree || !tree.root) {
+    if (typeof activeGraphPanCleanup === "function") {
+      activeGraphPanCleanup();
+      activeGraphPanCleanup = null;
+    }
     container.innerHTML = `<div class="tb-graph-empty">Нет данных для отображения графа</div>`;
     return;
   }
@@ -284,19 +319,31 @@ export function renderGraphView(container, params) {
         <span>Граф соединений: перетащите таблицу из сайдбара на карточку (или карточку за шапку на другую), чтобы прикрепить связь к нужному узлу.</span>
       </div>
 
-      <div class="tb-graph-viewport" id="tb-graph-viewport">
-        <!-- SVG-холст для соединительных стрелок -->
-        <svg class="tb-graph-svg-canvas" id="tb-graph-svg-canvas">
-          <defs>
-            <marker id="tb-graph-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#1a73e8"></path>
-            </marker>
-          </defs>
-          <g id="tb-graph-svg-edges"></g>
-        </svg>
+      <div class="tb-graph-stage">
+        <div class="lineage-toolbar tb-graph-toolbar" role="toolbar" aria-label="Масштабирование графа">
+          <button type="button" class="ln-tool-btn" data-tool="zoom-out" title="Уменьшить">${GRAPH_TOOL_ICONS.zoomOut}</button>
+          <button type="button" class="ln-tool-btn" data-tool="zoom-in" title="Увеличить">${GRAPH_TOOL_ICONS.zoomIn}</button>
+          <button type="button" class="ln-tool-btn" data-tool="fit" title="Вписать экран">${GRAPH_TOOL_ICONS.fit}</button>
+        </div>
 
-        <div class="tb-graph-tree-root">
-          ${renderGraphNodeBranch(root, { nodesByKey, baseKey, state, catalogData })}
+        <div class="tb-graph-viewport" id="tb-graph-viewport">
+          <div class="tb-graph-content" id="tb-graph-content">
+            <div class="tb-graph-canvas" id="tb-graph-canvas">
+              <!-- SVG-холст для соединительных стрелок -->
+              <svg class="tb-graph-svg-canvas" id="tb-graph-svg-canvas">
+                <defs>
+                  <marker id="tb-graph-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#1a73e8"></path>
+                  </marker>
+                </defs>
+                <g id="tb-graph-svg-edges"></g>
+              </svg>
+
+              <div class="tb-graph-tree-root">
+                ${renderGraphNodeBranch(root, { nodesByKey, baseKey, state, catalogData })}
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -306,6 +353,8 @@ export function renderGraphView(container, params) {
 
   // Навешиваем обработчики кликов и селектов
   attachGraphEvents(container, {
+    tree,
+    catalogData,
     onSetParent,
     onSetSource,
     onSetBase,
@@ -317,12 +366,135 @@ export function renderGraphView(container, params) {
     onClearFilter
   });
 
+  // Инициализируем Pan & Zoom (аналогично Lineage)
+  const panZoomCtrl = initGraphPanAndZoom(container, viewTransform);
+
   // Запускаем отрисовку SVG-линий связей
-  scheduleGraphLinesRedraw(container, tree);
+  scheduleGraphLinesRedraw(container, tree, viewTransform, panZoomCtrl);
+}
+
+/**
+ * Инициализация Pan & Zoom и кнопок масштабирования (аналогично Table/Column Lineage).
+ */
+function initGraphPanAndZoom(container, viewTransform) {
+  if (typeof activeGraphPanCleanup === "function") {
+    activeGraphPanCleanup();
+    activeGraphPanCleanup = null;
+  }
+
+  const viewport = container.querySelector("#tb-graph-viewport");
+  const content = container.querySelector("#tb-graph-content");
+  const canvas = container.querySelector("#tb-graph-canvas");
+  if (!viewport || !content || !canvas) return null;
+
+  const applyTransform = (smooth = false) => {
+    content.style.transition = smooth ? "transform 0.1s ease-out" : "none";
+    content.style.transform = `translate(${viewTransform.tx}px, ${viewTransform.ty}px) scale(${viewTransform.scale})`;
+  };
+
+  applyTransform(false);
+
+  const zoomAtPoint = (nextScale, anchorX, anchorY, smooth = true) => {
+    const clamped = Math.max(0.1, Math.min(4, nextScale));
+    const prevScale = viewTransform.scale || 1;
+    viewTransform.tx = anchorX - (anchorX - viewTransform.tx) * (clamped / prevScale);
+    viewTransform.ty = anchorY - (anchorY - viewTransform.ty) * (clamped / prevScale);
+    viewTransform.scale = clamped;
+    viewTransform.initialized = true;
+    applyTransform(smooth);
+  };
+
+  const fitToViewport = (smooth = true) => {
+    const pad = 40;
+    const sw = canvas.offsetWidth || canvas.scrollWidth;
+    const sh = canvas.offsetHeight || canvas.scrollHeight;
+    const vw = viewport.clientWidth;
+    const vh = viewport.clientHeight;
+    if (!sw || !sh || !vw || !vh) return;
+    const newScale = Math.max(0.1, Math.min((vw - pad) / sw, (vh - pad) / sh, 1));
+    viewTransform.scale = newScale;
+    viewTransform.tx = (vw - sw * newScale) / 2;
+    viewTransform.ty = (vh - sh * newScale) / 2;
+    viewTransform.initialized = true;
+    applyTransform(smooth);
+  };
+
+  const onWheel = (e) => {
+    e.preventDefault();
+    const rect = viewport.getBoundingClientRect();
+    const mouseX = e.clientX - rect.left;
+    const mouseY = e.clientY - rect.top;
+    const factor = e.deltaY > 0 ? 0.9 : 1.1;
+    zoomAtPoint(viewTransform.scale * factor, mouseX, mouseY, true);
+  };
+  viewport.addEventListener("wheel", onWheel, { passive: false });
+
+  let isPanning = false;
+  let startX = 0;
+  let startY = 0;
+
+  const stopPanning = () => {
+    if (!isPanning) return;
+    isPanning = false;
+    viewport.classList.remove("is-panning");
+  };
+
+  const onMouseDown = (e) => {
+    if (e.button !== 0) return;
+    if (
+      e.target.closest(
+        "button, select, input, textarea, a, label, [draggable='true'], .tb-graph-condition-pill, .tb-filter-row, .tb-filter-suggest, .lineage-toolbar"
+      )
+    ) {
+      return;
+    }
+    isPanning = true;
+    startX = e.clientX - viewTransform.tx;
+    startY = e.clientY - viewTransform.ty;
+    viewport.classList.add("is-panning");
+    content.style.transition = "none";
+  };
+
+  const onMouseMove = (e) => {
+    if (!isPanning) return;
+    viewTransform.tx = e.clientX - startX;
+    viewTransform.ty = e.clientY - startY;
+    viewTransform.initialized = true;
+    applyTransform(false);
+  };
+
+  viewport.addEventListener("mousedown", onMouseDown);
+  window.addEventListener("mousemove", onMouseMove);
+  window.addEventListener("mouseup", stopPanning);
+  window.addEventListener("blur", stopPanning);
+
+  container.querySelectorAll(".tb-graph-toolbar .ln-tool-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tool = btn.dataset.tool;
+      if (tool === "zoom-in") {
+        zoomAtPoint(viewTransform.scale * 1.25, viewport.clientWidth / 2, viewport.clientHeight / 2, true);
+      } else if (tool === "zoom-out") {
+        zoomAtPoint(viewTransform.scale * 0.8, viewport.clientWidth / 2, viewport.clientHeight / 2, true);
+      } else if (tool === "fit") {
+        fitToViewport(true);
+      }
+    });
+  });
+
+  activeGraphPanCleanup = () => {
+    stopPanning();
+    viewport.removeEventListener("wheel", onWheel);
+    viewport.removeEventListener("mousedown", onMouseDown);
+    window.removeEventListener("mousemove", onMouseMove);
+    window.removeEventListener("mouseup", stopPanning);
+    window.removeEventListener("blur", stopPanning);
+  };
+
+  return { applyTransform, viewport, canvas };
 }
 
 function attachGraphEvents(container, callbacks) {
-  const { onSetParent, onSetSource, onSetBase, onRemove, onAddMissing, onInsertBridge, onToggleFilter, onChangeFilter, onClearFilter } = callbacks;
+  const { tree, catalogData, onSetParent, onSetSource, onSetBase, onRemove, onAddMissing, onInsertBridge, onToggleFilter, onChangeFilter, onClearFilter } = callbacks;
 
   container.querySelectorAll(".tb-graph-parent-select").forEach(sel => {
     sel.addEventListener("change", () => {
@@ -379,7 +551,7 @@ function attachGraphEvents(container, callbacks) {
     });
   });
 
-  attachTableFilterEvents(container, { onToggleFilter, onChangeFilter, onClearFilter });
+  attachTableFilterEvents(container, { onToggleFilter, onChangeFilter, onClearFilter, tree, catalogData });
 }
 
 /**
@@ -387,17 +559,15 @@ function attachGraphEvents(container, callbacks) {
  */
 export function drawGraphEdges(container, tree) {
   if (!container || !tree || !tree.flatTreeList) return;
-  const viewport = container.querySelector("#tb-graph-viewport");
+  const canvas = container.querySelector("#tb-graph-canvas") || container.querySelector("#tb-graph-viewport");
   const svg = container.querySelector("#tb-graph-svg-canvas");
   const edgesGroup = container.querySelector("#tb-graph-svg-edges");
-  if (!viewport || !svg || !edgesGroup) return;
+  if (!canvas || !svg || !edgesGroup) return;
 
-  const viewportRect = viewport.getBoundingClientRect();
-  svg.setAttribute("width", viewport.scrollWidth.toString());
-  svg.setAttribute("height", viewport.scrollHeight.toString());
-
-  const scrollLeft = viewport.scrollLeft;
-  const scrollTop = viewport.scrollTop;
+  const svgWidth = Math.max(canvas.scrollWidth || 0, canvas.offsetWidth || 0);
+  const svgHeight = Math.max(canvas.scrollHeight || 0, canvas.offsetHeight || 0);
+  if (svgWidth > 0) svg.setAttribute("width", String(svgWidth));
+  if (svgHeight > 0) svg.setAttribute("height", String(svgHeight));
 
   let edgesHtml = "";
 
@@ -407,21 +577,21 @@ export function drawGraphEdges(container, tree) {
     const parentId = `tb-gnode-${node.parentKey.replace(/[^a-zA-Z0-9_]/g, '_')}`;
     const childId = `tb-gnode-${node.key.replace(/[^a-zA-Z0-9_]/g, '_')}`;
 
-    const parentEl = viewport.querySelector(`#${parentId}`);
-    const childEl = viewport.querySelector(`#${childId}`);
+    const parentEl = canvas.querySelector(`#${parentId}`);
+    const childEl = canvas.querySelector(`#${childId}`);
 
     if (!parentEl || !childEl) continue;
 
-    const pRect = parentEl.getBoundingClientRect();
-    const cRect = childEl.getBoundingClientRect();
+    const pRect = getLocalRect(parentEl, canvas);
+    const cRect = getLocalRect(childEl, canvas);
 
     // Координаты нижнего центра родителя
-    const x1 = (pRect.left + pRect.width / 2) - viewportRect.left + scrollLeft;
-    const y1 = pRect.bottom - viewportRect.top + scrollTop;
+    const x1 = pRect.left + pRect.width / 2;
+    const y1 = pRect.bottom;
 
     // Координаты верхнего центра потомка
-    const x2 = (cRect.left + cRect.width / 2) - viewportRect.left + scrollLeft;
-    const y2 = cRect.top - viewportRect.top + scrollTop;
+    const x2 = cRect.left + cRect.width / 2;
+    const y2 = cRect.top;
 
     // Гладкая кубическая кривая Безье
     const deltaY = Math.max(20, Math.abs(y2 - y1) * 0.5);
@@ -443,8 +613,19 @@ export function drawGraphEdges(container, tree) {
   edgesGroup.innerHTML = edgesHtml;
 }
 
-function scheduleGraphLinesRedraw(container, tree) {
+function scheduleGraphLinesRedraw(container, tree, viewTransform = null, panZoomCtrl = null) {
   requestAnimationFrame(() => {
+    if (viewTransform && !viewTransform.initialized && panZoomCtrl) {
+      const { viewport, canvas, applyTransform } = panZoomCtrl;
+      const vw = viewport.clientWidth;
+      const sw = canvas.offsetWidth || canvas.scrollWidth;
+      if (vw > 0 && sw > 0) {
+        viewTransform.tx = sw > vw ? (vw - sw) / 2 : 0;
+        viewTransform.ty = 0;
+        viewTransform.initialized = true;
+        applyTransform(false);
+      }
+    }
     drawGraphEdges(container, tree);
     // Повторный прогон после возможного reflow шрифтов
     setTimeout(() => drawGraphEdges(container, tree), 80);

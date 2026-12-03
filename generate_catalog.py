@@ -14,7 +14,12 @@ import time
 from config import load_config
 from metadata_loader import extract_metadata, load_source_system_map, load_source_system_details
 from sql_loader import load_sql_transformations
-from lineage.table_lineage import compute_table_lineage
+from lineage.table_lineage import (
+    compute_table_lineage,
+    _extract_all_explicit_target_dbs,
+    _CREATE_TARGET_RE,
+    _INTO_TARGET_RE,
+)
 from lineage.column_lineage import compute_column_lineage, compute_column_sources, _strip_sql_comments
 from site_builder import generate_html
 
@@ -29,15 +34,6 @@ if sys.platform == "win32" and __name__ == "__main__":
 
 import re
 
-_CREATE_TARGET_RE = re.compile(
-    r'\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:UNLOGGED\s+)?(?:MATERIALIZED\s+)?(?:TABLE|VIEW)\s+'
-    r'(?:IF\s+NOT\s+EXISTS\s+)?([\w"]+\.[\w"]+\.[\w"]+)',
-    re.IGNORECASE,
-)
-_INTO_TARGET_RE = re.compile(
-    r'\bINTO\s+(?:UNLOGGED\s+|TEMP\s+|TEMPORARY\s+)?(?:TABLE\s+)?([\w"]+\.[\w"]+\.[\w"]+)',
-    re.IGNORECASE,
-)
 _FROM_JOIN_TABLE_RE = re.compile(
     r'(\b(?:FROM|JOIN)\s+)'          # ключевое слово
     r'([\w]+\.[\w.]+)'               # schema.table или db.schema.table
@@ -115,37 +111,6 @@ def _add_db_to_foreign_schemas(script: str) -> str:
         )
         script = pattern.sub(f'{db_prefix}.{foreign_schema}.', script)
     return script
-
-
-def _extract_all_explicit_target_dbs(script: str) -> list[str]:
-    """
-    Извлекает все явные db-префиксы из целевых инструкций (CREATE [UNLOGGED] TABLE/VIEW,
-    INSERT INTO, SELECT ... INTO), если цель указана 3 компонентами (db.schema.table).
-    Использует линейные (O(N)) предкомпилированные паттерны без catastrophic backtracking.
-    """
-    if not script:
-        return []
-    cleaned = _strip_sql_comments(script)
-    matches: list[tuple[int, str]] = []
-    for m in _CREATE_TARGET_RE.finditer(cleaned):
-        parts = m.group(1).replace('"', '').split('.')
-        if len(parts) == 3:
-            db_part = parts[0].lower()
-            if db_part and db_part != "pg_temp":
-                matches.append((m.start(), db_part))
-    if "INTO" in cleaned.upper():
-        for m in _INTO_TARGET_RE.finditer(cleaned):
-            parts = m.group(1).replace('"', '').split('.')
-            if len(parts) == 3:
-                db_part = parts[0].lower()
-                if db_part and db_part != "pg_temp":
-                    matches.append((m.start(), db_part))
-    matches.sort(key=lambda x: x[0])
-    seen = []
-    for _, db_part in matches:
-        if db_part not in seen:
-            seen.append(db_part)
-    return seen
 
 
 def _extract_explicit_target_db(script: str) -> str:

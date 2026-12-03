@@ -929,6 +929,76 @@ function runTest() {
             throw new Error(`Не должен синтезироваться несуществующий ключ! Получено: ${cra2Join.condition}`);
           }
 
+          // 22. Выбор конкретных полей в обычном режиме SQL (enableTimelineSlicing = false)
+          const normalSelectCatalog = {
+            dds: {
+              core: {
+                acct_base: {
+                  columns: [
+                    { name: "account_id", type: "bigint" },
+                    { name: "account_number", type: "text" },
+                    { name: "is_active", type: "boolean" }
+                  ]
+                },
+                acct_prop: {
+                  columns: [
+                    { name: "account_id", type: "bigint" },
+                    { name: "prop_value", type: "text" },
+                    { name: "is_active", type: "boolean" },
+                    { name: "dwh_start_date", type: "timestamp" }
+                  ]
+                },
+                acct_unused: {
+                  columns: [
+                    { name: "account_id", type: "bigint" },
+                    { name: "unused_note", type: "text" }
+                  ]
+                }
+              }
+            }
+          };
+          const normalSelectTables = [
+            { db: "dds", schema: "core", table: "acct_base" },
+            { db: "dds", schema: "core", table: "acct_prop" },
+            { db: "dds", schema: "core", table: "acct_unused" }
+          ];
+          const normalSelectedSql = generateSqlTemplate(normalSelectTables, {
+            catalogData: normalSelectCatalog,
+            baseTableKey: "dds.core.acct_base",
+            enableTimelineSlicing: false,
+            selectedColumns: {
+              "dds.core.acct_base": ["account_id", "is_active"],
+              "dds.core.acct_prop": ["prop_value", "is_active", "dwh_start_date"]
+            }
+          });
+          if (normalSelectedSql.includes(".*")) {
+            throw new Error(`В режиме выбранных полей обычного SQL не должно быть alias.*! Получено:\n${normalSelectedSql}`);
+          }
+          if (!normalSelectedSql.includes("ab.account_id,") ||
+              !normalSelectedSql.includes("ab.is_active,") ||
+              !normalSelectedSql.includes("ap.prop_value,") ||
+              !normalSelectedSql.includes("ap.is_active AS ap_is_active,") ||
+              !normalSelectedSql.includes("ap.dwh_start_date")) {
+            throw new Error(`Некорректный SELECT выбранных/технических/одноименных полей в обычном режиме! Получено:\n${normalSelectedSql}`);
+          }
+          if (normalSelectedSql.includes("LEFT JOIN dds.core.acct_unused")) {
+            throw new Error(`Неиспользуемая LEFT JOIN таблица acct_unused без выбранных полей должна исключаться! Получено:\n${normalSelectedSql}`);
+          }
+          if (!normalSelectedSql.includes("Пропущенные таблицы") || !normalSelectedSql.includes("acct_unused")) {
+            throw new Error(`Ожидалось упоминание пропущенной таблицы acct_unused в комментарии! Получено:\n${normalSelectedSql}`);
+          }
+
+          // Пустой словарь выбранных колонок должен безопасно откатываться к alias.*
+          const normalEmptyFallbackSql = generateSqlTemplate(normalSelectTables, {
+            catalogData: normalSelectCatalog,
+            baseTableKey: "dds.core.acct_base",
+            enableTimelineSlicing: false,
+            selectedColumns: {}
+          });
+          if (!normalEmptyFallbackSql.includes("ab.*") || !normalEmptyFallbackSql.includes("LEFT JOIN dds.core.acct_unused")) {
+            throw new Error(`Пустой словарь selectedColumns должен откатываться к стандартному alias.*! Получено:\n${normalEmptyFallbackSql}`);
+          }
+
           console.log("✓ Чистый SELECT формируется без CTAS и без шапки");
           console.log("✓ Таблицы из одной БД dds остаются локальными (без ext_*)");
           console.log("✓ Автоматический переход dds.core -> dm.ext_dds при кросс-базовом запросе (dm + dds)");
@@ -942,6 +1012,7 @@ function runTest() {
           console.log("✓ Выбор связей берёт строго чистые ключевые равенства без вариантов [исходное с фильтрами]");
           console.log("✓ Сквозная дедупликация колонок в финальном SELECT (Timeline Slicing) предотвращает SQL Error 42701");
           console.log("✓ Атрибутивный режим Timeline Slicing (выбор полей + Gaps & Islands + мосты + ARRAY_AGG uuid + коллизии) работает корректно");
+          console.log("✓ Выбор конкретных полей в обычном режиме SELECT (включая ключи/тех. поля, алиасирование коллизий и пропуск пустых LEFT JOIN) работает корректно");
           console.log("✓ Пользовательские WHERE-фильтры таблиц (filtered_<alias> CTE) корректно работают в Timeline Slicing и обычном режиме");
           console.log("✓ Парсинг ON с балансом скобок (tsrange, внешние скобки) и поиск промежуточных таблиц-мостов (2-hop/CTE) работают корректно");
           console.log("✓ ВСЕ ПРОВЕРКИ JOIN INFERENCE ПРОЙДЕНЫ УСПЕШНО");

@@ -33,7 +33,8 @@ export const templateBuilderState = {
   userSelectedParents: {}, // Map<tableKey, parentTableKey> - пользовательский выбор родительской таблицы (ветвление JOIN)
   userTableFilters: {}, // Map<tableKey, string> - пользовательские WHERE-фильтры на таблицы
   expandedFilterKeys: {}, // Map<tableKey, boolean> - раскрытые строки фильтров в карточках
-  viewMode: "tree", // "tree" (Вариант 1: Древовидный список) | "graph" (Вариант 2: Граф соединений)
+  viewMode: "graph", // "graph" (Граф соединений) | "tree" (Древовидный список)
+  graphViewTransform: { scale: 1, tx: 0, ty: 0, initialized: false },
   defaultJoinType: "LEFT JOIN",
   enableTimelineSlicing: false, // Режим нарезки временных интервалов SCD2
   timelineAttributeMode: "all", // "all" (все поля) | "selected" (только выбранные поля)
@@ -212,6 +213,7 @@ export function removeTableFromBuilder(tableKey) {
 
   if (templateBuilderState.selectedTables.length === 0) {
     templateBuilderState.generatedSql = "";
+    templateBuilderState.graphViewTransform = { scale: 1, tx: 0, ty: 0, initialized: false };
     templateBuilderState.notify();
   } else if (templateBuilderState.generatedSql) {
     generateTemplateSql({ scrollToResult: false });
@@ -353,37 +355,54 @@ export function setTemplateViewMode(mode) {
 }
 
 /**
- * Возвращает список выбираемых бизнес-колонок таблицы (без технических SCD2 полей и мастер-ключа).
+ * Проверяет, активен ли сейчас режим Timeline Slicing для текущего набора таблиц.
  */
-function getSelectableColumnsForTable(tableObj, masterKeySet, catalogData) {
-  return getTableColumnObjects(tableObj, catalogData).filter(c => {
+function isTimelineSlicingActive(catalogData = (typeof window !== "undefined" ? window.catalogData : null) || null) {
+  return !!templateBuilderState.enableTimelineSlicing &&
+    canApplyTimelineSlicing(templateBuilderState.selectedTables, catalogData);
+}
+
+/**
+ * Возвращает список выбираемых колонок таблицы:
+ * - в режиме Timeline Slicing — только бизнес-атрибуты (без технических SCD2 полей и мастер-ключа);
+ * - в обычном SQL-режиме — все колонки таблицы (включая ключи и технические поля).
+ */
+function getSelectableColumnsForTable(tableObj, masterKeySet, catalogData, isSlicingActive = true) {
+  const allCols = getTableColumnObjects(tableObj, catalogData);
+  if (!isSlicingActive) {
+    return allCols;
+  }
+  return allCols.filter(c => {
     const low = (c.name || "").toLowerCase();
     return low && !TECHNICAL_COLUMN_NAMES.has(low) && !masterKeySet.has(low);
   });
 }
 
 /**
- * Подсчитывает количество выбранных отслеживаемых бизнес-полей across выбранных таблиц.
+ * Подсчитывает количество выбранных полей across выбранных таблиц для текущего режима генерации SQL.
  */
-function countSelectedBusinessColumns(selectedTables, catalogData) {
+function countSelectedBusinessColumns(selectedTables, catalogData, isSlicingActive = isTimelineSlicingActive(catalogData)) {
   if (!selectedTables || selectedTables.length === 0) return 0;
-  const plan = buildJoinPlan(selectedTables, {
-    catalogData,
-    baseTableKey: templateBuilderState.baseTableKey,
-    defaultJoinType: templateBuilderState.defaultJoinType,
-    userSelectedSources: templateBuilderState.userSelectedSources,
-    userSelectedParents: templateBuilderState.userSelectedParents
-  });
-  const masterKeySet = new Set(extractTimelineMasterKeyCols(plan, catalogData).map(k => k.toLowerCase()));
+  let masterKeySet = new Set();
+  if (isSlicingActive) {
+    const plan = buildJoinPlan(selectedTables, {
+      catalogData,
+      baseTableKey: templateBuilderState.baseTableKey,
+      defaultJoinType: templateBuilderState.defaultJoinType,
+      userSelectedSources: templateBuilderState.userSelectedSources,
+      userSelectedParents: templateBuilderState.userSelectedParents
+    });
+    masterKeySet = new Set(extractTimelineMasterKeyCols(plan, catalogData).map(k => k.toLowerCase()));
+  }
   let total = 0;
   for (const t of selectedTables) {
     const key = getTableKey(t);
     const chosen = templateBuilderState.timelineSelectedColumns[key];
     if (!Array.isArray(chosen) || chosen.length === 0) continue;
-    const validCols = new Set(getSelectableColumnsForTable(t, masterKeySet, catalogData).map(c => c.name.toLowerCase()));
+    const validCols = new Set(getSelectableColumnsForTable(t, masterKeySet, catalogData, isSlicingActive).map(c => c.name.toLowerCase()));
     for (const c of chosen) {
       const low = String(c).toLowerCase();
-      if (validCols.size > 0 ? validCols.has(low) : (!TECHNICAL_COLUMN_NAMES.has(low) && !masterKeySet.has(low))) {
+      if (validCols.size > 0 ? validCols.has(low) : (!isSlicingActive || (!TECHNICAL_COLUMN_NAMES.has(low) && !masterKeySet.has(low)))) {
         total++;
       }
     }
@@ -444,17 +463,24 @@ export function selectAllTimelineColumns(tableKey) {
   if (!tableObj) return;
 
   const catalogData = window.catalogData || null;
-  const plan = buildJoinPlan(templateBuilderState.selectedTables, {
-    catalogData,
-    baseTableKey: templateBuilderState.baseTableKey,
-    defaultJoinType: templateBuilderState.defaultJoinType,
-    userSelectedSources: templateBuilderState.userSelectedSources,
-    userSelectedParents: templateBuilderState.userSelectedParents
-  });
-  const masterKeySet = new Set(extractTimelineMasterKeyCols(plan, catalogData).map(k => k.toLowerCase()));
+  const isSlicing = isTimelineSlicingActive(catalogData);
+  const masterKeySet = isSlicing
+    ? new Set(
+        extractTimelineMasterKeyCols(
+          buildJoinPlan(templateBuilderState.selectedTables, {
+            catalogData,
+            baseTableKey: templateBuilderState.baseTableKey,
+            defaultJoinType: templateBuilderState.defaultJoinType,
+            userSelectedSources: templateBuilderState.userSelectedSources,
+            userSelectedParents: templateBuilderState.userSelectedParents
+          }),
+          catalogData
+        ).map(k => k.toLowerCase())
+      )
+    : new Set();
   const query = (templateBuilderState.timelineColumnFilter || "").trim().toLowerCase();
 
-  const matchingCols = getSelectableColumnsForTable(tableObj, masterKeySet, catalogData)
+  const matchingCols = getSelectableColumnsForTable(tableObj, masterKeySet, catalogData, isSlicing)
     .filter(c => !query || c.name.toLowerCase().includes(query) || (c.description || "").toLowerCase().includes(query))
     .map(c => c.name);
 
@@ -507,6 +533,7 @@ export function clearBuilderTables() {
   templateBuilderState.timelineSelectedColumns = {};
   templateBuilderState.timelineColumnFilter = "";
   templateBuilderState.timelineCollapsedTables = {};
+  templateBuilderState.graphViewTransform = { scale: 1, tx: 0, ty: 0, initialized: false };
   templateBuilderState.generatedSql = "";
   templateBuilderState.notify();
 }
@@ -672,15 +699,17 @@ export function generateTemplateSql(opts = {}) {
   }
 
   const catalogData = window.catalogData || null;
-  const isSelectedAttrMode = templateBuilderState.enableTimelineSlicing &&
-    canApplyTimelineSlicing(templateBuilderState.selectedTables, catalogData) &&
-    templateBuilderState.timelineAttributeMode === "selected";
+  const isSlicing = isTimelineSlicingActive(catalogData);
+  const isSelectedAttrMode = templateBuilderState.timelineAttributeMode === "selected";
 
   if (isSelectedAttrMode) {
-    const selectedCount = countSelectedBusinessColumns(templateBuilderState.selectedTables, catalogData);
+    const selectedCount = countSelectedBusinessColumns(templateBuilderState.selectedTables, catalogData, isSlicing);
     if (selectedCount === 0) {
       if (scrollToResult) {
-        showToast("Отметьте хотя бы одно поле для нарезки изменений", "warning");
+        showToast(
+          isSlicing ? "Отметьте хотя бы одно поле для нарезки изменений" : "Отметьте хотя бы одно поле для SELECT",
+          "warning"
+        );
       } else {
         templateBuilderState.generatedSql = "";
         if (skipNotify) {
@@ -701,6 +730,7 @@ export function generateTemplateSql(opts = {}) {
     userSelectedParents: templateBuilderState.userSelectedParents,
     enableTimelineSlicing: templateBuilderState.enableTimelineSlicing,
     timelineColumns: isSelectedAttrMode ? templateBuilderState.timelineSelectedColumns : null,
+    selectedColumns: isSelectedAttrMode ? templateBuilderState.timelineSelectedColumns : null,
     userTableFilters: templateBuilderState.userTableFilters
   });
 
@@ -985,7 +1015,7 @@ function initDragAndDrop() {
 // РЕНДЕРИНГ ШТОРКИ И КОМПОНЕНТОВ (DOM Renderer)
 // ============================================================================
 
-function renderTableList(container) {
+export function renderTableList(container) {
   if (!container) return;
   const tables = templateBuilderState.selectedTables;
 
@@ -1015,14 +1045,24 @@ function renderTableList(container) {
 
   const tree = buildHierarchyTree(plan.fromTable, plan.joinPlan, plan.aliasMap);
   latestTreeNodesByKey = tree.nodesByKey || new Map();
-  const viewMode = templateBuilderState.viewMode || "tree";
+  const viewMode = templateBuilderState.viewMode || "graph";
 
   // Рендерим панель переключения режима и контейнер для содержимого
   container.innerHTML = `
     <div class="tb-view-mode-bar">
       <span class="tb-view-mode-title">Вид структуры:</span>
       <div class="tb-view-mode-toggle" role="radiogroup" aria-label="Вид структуры соединений">
-        <label class="tb-view-mode-pill ${viewMode === 'tree' ? 'active' : ''}" title="Вариант 1: Иерархический список карточек с отступами и ветвлением">
+        <label class="tb-view-mode-pill ${viewMode === 'graph' ? 'active' : ''}" title="Интерактивный граф-диаграмма связей">
+          <input type="radio" name="tb-view-mode" value="graph" ${viewMode === 'graph' ? 'checked' : ''} onchange="window.setTemplateViewMode('graph')">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="9" y="3" width="6" height="4" rx="1"></rect>
+            <rect x="2" y="17" width="6" height="4" rx="1"></rect>
+            <rect x="16" y="17" width="6" height="4" rx="1"></rect>
+            <path d="M12 7v4M5 17v-2a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v2"></path>
+          </svg>
+          <span>Граф связей (схема)</span>
+        </label>
+        <label class="tb-view-mode-pill ${viewMode === 'tree' ? 'active' : ''}" title="Иерархический список карточек с отступами и ветвлением">
           <input type="radio" name="tb-view-mode" value="tree" ${viewMode === 'tree' ? 'checked' : ''} onchange="window.setTemplateViewMode('tree')">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
             <line x1="8" y1="6" x2="21" y2="6"></line>
@@ -1033,16 +1073,6 @@ function renderTableList(container) {
             <line x1="3" y1="18" x2="3.01" y2="18"></line>
           </svg>
           <span>Древовидный список</span>
-        </label>
-        <label class="tb-view-mode-pill ${viewMode === 'graph' ? 'active' : ''}" title="Вариант 2: Интерактивный граф-диаграмма связей по эскизу">
-          <input type="radio" name="tb-view-mode" value="graph" ${viewMode === 'graph' ? 'checked' : ''} onchange="window.setTemplateViewMode('graph')">
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="9" y="3" width="6" height="4" rx="1"></rect>
-            <rect x="2" y="17" width="6" height="4" rx="1"></rect>
-            <rect x="16" y="17" width="6" height="4" rx="1"></rect>
-            <path d="M12 7v4M5 17v-2a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v2"></path>
-          </svg>
-          <span>Граф связей (схема)</span>
         </label>
       </div>
     </div>
@@ -1058,6 +1088,7 @@ function renderTableList(container) {
     tree,
     catalogData: window.catalogData || null,
     state: templateBuilderState,
+    viewTransform: templateBuilderState.graphViewTransform,
     onSetParent: (childKey, parentKey) => setTableParent(childKey, parentKey),
     onSetSource: (tblKey, srcId) => setTableJoinSource(tblKey, srcId),
     onSetBase: (tblKey) => setBaseTable(tblKey),
@@ -1134,13 +1165,15 @@ function escapeHtml(str) {
     .replace(/'/g, "&#039;");
 }
 
-function ensureTimelineAttrRoot(timelineGroup) {
+function ensureTimelineAttrRoot(settingsGrid) {
   let root = document.getElementById("tb-tl-attr-root");
-  if (!root && timelineGroup) {
+  if (!root && settingsGrid) {
     root = document.createElement("div");
     root.id = "tb-tl-attr-root";
     root.className = "tb-tl-attr-root";
-    timelineGroup.appendChild(root);
+    settingsGrid.appendChild(root);
+  } else if (root && settingsGrid && root.parentElement !== settingsGrid) {
+    settingsGrid.appendChild(root);
   }
   if (root && !root.dataset.tlBound) {
     root.dataset.tlBound = "1";
@@ -1202,7 +1235,8 @@ function renderTimelineAttributeList(root) {
   const summaryEl = root.querySelector("#tb-tl-attr-summary");
   const modeCountEl = root.querySelector(".tb-tl-mode-count");
   const catalogData = window.catalogData || null;
-  const totalSelected = countSelectedBusinessColumns(templateBuilderState.selectedTables, catalogData);
+  const isSlicing = isTimelineSlicingActive(catalogData);
+  const totalSelected = countSelectedBusinessColumns(templateBuilderState.selectedTables, catalogData, isSlicing);
 
   if (modeCountEl) {
     modeCountEl.textContent = totalSelected > 0 ? `${totalSelected}` : "";
@@ -1212,7 +1246,9 @@ function renderTimelineAttributeList(root) {
   if (summaryEl) {
     if (totalSelected > 0) {
       summaryEl.className = "tb-tl-attr-summary tb-tl-attr-summary--active";
-      summaryEl.textContent = `Отслеживается полей: ${totalSelected}`;
+      summaryEl.textContent = isSlicing
+        ? `Отслеживается полей: ${totalSelected}`
+        : `Выбрано полей: ${totalSelected}`;
     } else {
       summaryEl.className = "tb-tl-attr-summary tb-tl-attr-summary--warn";
       summaryEl.textContent = "Выберите хотя бы 1 поле";
@@ -1231,9 +1267,11 @@ function renderTimelineAttributeList(root) {
     userSelectedParents: templateBuilderState.userSelectedParents
   });
   const tree = buildHierarchyTree(plan.fromTable, plan.joinPlan, plan.aliasMap);
-  const fromKeyCols = extractTimelineMasterKeyCols(plan, catalogData);
+  const fromKeyCols = isSlicing ? extractTimelineMasterKeyCols(plan, catalogData) : [];
   const masterKeySet = new Set(fromKeyCols.map(k => k.toLowerCase()));
-  const activeTableKeys = resolveTimelineActiveTableKeys(plan, templateBuilderState.timelineSelectedColumns, catalogData);
+  const activeTableKeys = resolveTimelineActiveTableKeys(plan, templateBuilderState.timelineSelectedColumns, catalogData, {
+    allowTechnicalAndKeys: !isSlicing
+  });
   const query = (templateBuilderState.timelineColumnFilter || "").trim().toLowerCase();
 
   let html = "";
@@ -1244,7 +1282,7 @@ function renderTimelineAttributeList(root) {
     const isBase = node.isBase || key === plan.fromKey;
     const isCollapsed = !!templateBuilderState.timelineCollapsedTables[key];
 
-    const selectableCols = getSelectableColumnsForTable(t, masterKeySet, catalogData);
+    const selectableCols = getSelectableColumnsForTable(t, masterKeySet, catalogData, isSlicing);
     const chosenList = templateBuilderState.timelineSelectedColumns[key] || [];
     const chosenSet = new Set(chosenList.map(c => c.toLowerCase()));
 
@@ -1262,9 +1300,15 @@ function renderTimelineAttributeList(root) {
     } else if (!isBase && isActiveInSql) {
       statusHtml = `<span class="tb-tl-tbl-status tb-tl-tbl-status--bridge" title="Промежуточная таблица-мост или INNER JOIN: участвует в соединении, поля в SELECT не выводятся">мост</span>`;
     } else if (!isBase) {
-      statusHtml = `<span class="tb-tl-tbl-status tb-tl-tbl-status--idle" title="0 полей выбрано — эта таблица не дробит шкалу и не ограничивает срез">не влияет</span>`;
-    } else {
+      const idleText = isSlicing ? "не влияет" : "пропущена";
+      const idleTitle = isSlicing
+        ? "0 полей выбрано — эта таблица не дробит шкалу и не ограничивает срез"
+        : "0 полей выбрано — LEFT JOIN этой таблицы будет исключён из скрипта";
+      statusHtml = `<span class="tb-tl-tbl-status tb-tl-tbl-status--idle" title="${idleTitle}">${idleText}</span>`;
+    } else if (isSlicing) {
       statusHtml = `<span class="tb-tl-tbl-status tb-tl-tbl-status--bridge" title="Базовая таблица FROM — поставляет мастер-ключ сущности">ключ FROM</span>`;
+    } else {
+      statusHtml = `<span class="tb-tl-tbl-status tb-tl-tbl-status--bridge" title="Базовая таблица FROM">база FROM</span>`;
     }
 
     html += `
@@ -1286,7 +1330,7 @@ function renderTimelineAttributeList(root) {
 
     if (!isCollapsed) {
       html += `<div class="tb-tl-attr-chips">`;
-      if (isBase && !query) {
+      if (isSlicing && isBase && !query) {
         for (const mk of fromKeyCols) {
           html += `
             <span class="tb-tl-col-chip tb-tl-col-chip--key" title="Мастер-ключ сущности: всегда включается автоматически из i.${escapeHtml(mk)}">
@@ -1321,7 +1365,7 @@ function renderTimelineAttributeList(root) {
           `;
         }
       } else if (selectableCols.length === 0) {
-        html += `<span class="tb-tl-empty-match">Нет дополнительных бизнес-полей</span>`;
+        html += `<span class="tb-tl-empty-match">${isSlicing ? "Нет дополнительных бизнес-полей" : "Нет данных о колонках"}</span>`;
       } else {
         html += `<span class="tb-tl-empty-match">Нет полей по фильтру «${escapeHtml(query)}»</span>`;
       }
@@ -1338,32 +1382,47 @@ function renderTimelineAttributeList(root) {
 
 function renderTimelineAttributePanel(root) {
   if (!root) return;
-  if (!templateBuilderState.enableTimelineSlicing) {
+  if (!templateBuilderState.selectedTables || templateBuilderState.selectedTables.length === 0) {
     root.innerHTML = "";
     root.dataset.mode = "";
+    root.dataset.renderKey = "";
     root.classList.remove("is-open");
     return;
   }
 
   root.classList.add("is-open");
+  const catalogData = window.catalogData || null;
+  const isSlicing = isTimelineSlicingActive(catalogData);
   const mode = templateBuilderState.timelineAttributeMode || "all";
-  const totalSelected = countSelectedBusinessColumns(templateBuilderState.selectedTables, window.catalogData);
-  const needsRebuild = root.dataset.mode !== mode || !root.querySelector(".tb-tl-mode-row");
+  const renderKey = `${mode}:${isSlicing ? "slicing" : "normal"}`;
+  const totalSelected = countSelectedBusinessColumns(templateBuilderState.selectedTables, catalogData, isSlicing);
+  const needsRebuild = root.dataset.renderKey !== renderKey || !root.querySelector(".tb-tl-mode-row");
 
   if (needsRebuild) {
     root.dataset.mode = mode;
+    root.dataset.renderKey = renderKey;
     const filterVal = escapeHtml(templateBuilderState.timelineColumnFilter || "");
     const hasFilter = (templateBuilderState.timelineColumnFilter || "").length > 0;
+    const modeLabel = isSlicing ? "Гранулярность нарезки:" : "Выбор полей (SELECT):";
+    const allTitle = isSlicing
+      ? "Стандартный режим: выводить все поля таблиц и резать по всем версиям"
+      : "Стандартный режим: выводить все поля каждой таблицы (alias.*)";
+    const selectedTitle = isSlicing
+      ? "Нарезка и склейка интервалов строго по изменениям выбранных полей"
+      : "Включить в SELECT только отмеченные колонки выбранных таблиц";
+    const footerHtml = isSlicing
+      ? `Мастер-ключ и поля истории (<code>dwh_start_date</code>, <code>dwh_end_date</code>, <code>is_active</code>, <code>is_deleted</code>, <code>source_system_id</code>) добавляются автоматически; смежные неизменные интервалы схлопываются (<code>Gaps &amp; Islands</code>).`
+      : `В <code>SELECT</code> попадут только отмеченные поля (одноименные колонки разных таблиц автоматически получат алиас <code>alias_column</code>). Таблицы <code>LEFT JOIN</code> без выбранных полей и зависимых узлов исключаются.`;
 
     let html = `
       <div class="tb-tl-mode-row">
-        <span class="tb-tl-mode-label">Гранулярность нарезки:</span>
-        <div class="tb-tl-mode-toggle" role="radiogroup" aria-label="Режим полей для Timeline Slicing">
-          <label class="tb-tl-mode-pill ${mode === 'all' ? 'active' : ''}" title="Стандартный режим: выводить все поля таблиц и резать по всем версиям">
+        <span class="tb-tl-mode-label">${modeLabel}</span>
+        <div class="tb-tl-mode-toggle" role="radiogroup" aria-label="Режим выбора полей">
+          <label class="tb-tl-mode-pill ${mode === 'all' ? 'active' : ''}" title="${allTitle}">
             <input type="radio" name="tb-tl-attr-mode" value="all" ${mode === 'all' ? 'checked' : ''}>
             <span>Все поля таблиц</span>
           </label>
-          <label class="tb-tl-mode-pill ${mode === 'selected' ? 'active' : ''}" title="Нарезка и склейка интервалов строго по изменениям выбранных полей">
+          <label class="tb-tl-mode-pill ${mode === 'selected' ? 'active' : ''}" title="${selectedTitle}">
             <input type="radio" name="tb-tl-attr-mode" value="selected" ${mode === 'selected' ? 'checked' : ''}>
             <span>Только выбранные поля</span>
             <span class="tb-tl-mode-count ${totalSelected > 0 ? 'is-visible' : ''}">${totalSelected > 0 ? totalSelected : ''}</span>
@@ -1395,9 +1454,7 @@ function renderTimelineAttributePanel(root) {
             <span id="tb-tl-attr-summary" class="tb-tl-attr-summary"></span>
           </div>
           <div id="tb-tl-attr-tables" class="tb-tl-attr-tables"></div>
-          <div class="tb-tl-attr-footer">
-            Мастер-ключ и поля истории (<code>dwh_start_date</code>, <code>dwh_end_date</code>, <code>is_active</code>, <code>is_deleted</code>, <code>source_system_id</code>) добавляются автоматически; смежные неизменные интервалы схлопываются (<code>Gaps &amp; Islands</code>).
-          </div>
+          <div class="tb-tl-attr-footer">${footerHtml}</div>
         </div>
       `;
     }
@@ -1443,17 +1500,16 @@ function updateBuilderUI() {
   // Управление видимостью чек-бокса Timeline Slicing и панели выбора полей
   const timelineGroup = document.getElementById("tb-timeline-group");
   const timelineCheckbox = document.getElementById("tb-timeline-checkbox");
+  const settingsGrid = timelineGroup?.closest(".tb-settings-grid") || document.querySelector("#template-builder-drawer .tb-settings-grid");
   const canSlicing = canApplyTimelineSlicing(templateBuilderState.selectedTables, window.catalogData);
 
   if (timelineGroup) {
-    const tlAttrRoot = ensureTimelineAttrRoot(timelineGroup);
     if (canSlicing) {
       timelineGroup.style.display = "flex";
       timelineGroup.classList.add("tb-visible");
       if (timelineCheckbox) {
         timelineCheckbox.checked = !!templateBuilderState.enableTimelineSlicing;
       }
-      renderTimelineAttributePanel(tlAttrRoot);
     } else {
       timelineGroup.style.display = "none";
       timelineGroup.classList.remove("tb-visible");
@@ -1461,8 +1517,12 @@ function updateBuilderUI() {
       if (timelineCheckbox) {
         timelineCheckbox.checked = false;
       }
-      renderTimelineAttributePanel(tlAttrRoot);
     }
+  }
+
+  const tlAttrRoot = ensureTimelineAttrRoot(settingsGrid);
+  if (tlAttrRoot) {
+    renderTimelineAttributePanel(tlAttrRoot);
   }
 
   const resultContainer = document.getElementById("tb-result-container");

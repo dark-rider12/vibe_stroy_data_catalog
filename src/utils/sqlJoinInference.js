@@ -2212,24 +2212,90 @@ export function extractTimelineMasterKeyCols(plan, catalogData) {
 }
 
 /**
- * Вычисляет активные таблицы для Timeline Slicing в режиме выбора конкретных полей:
+ * Нормализует объект выбранных колонок { [tableKey]: string[] } в Map с ключами в нижнем регистре.
+ */
+function buildSelectedColumnsMap(selectedColumns) {
+  const map = new Map();
+  if (selectedColumns && typeof selectedColumns === "object") {
+    for (const [k, cols] of Object.entries(selectedColumns)) {
+      if (Array.isArray(cols)) {
+        map.set(k.toLowerCase(), cols.map(c => String(c)));
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Создает резолвер выбранных колонок для SELECT с автодедупликацией одноименных полей (alias_col).
+ */
+function createSelectedColumnResolver(catalogData, selectedColsByTable, { reservedOutNames = [], excludedColNames = [] } = {}) {
+  const seenOutNames = new Set(reservedOutNames.map(c => String(c).toLowerCase()));
+  const excludedSet = new Set(excludedColNames.map(c => String(c).toLowerCase()));
+
+  const allocateOutCol = (alias, colName) => {
+    const low = colName.toLowerCase();
+    if (!seenOutNames.has(low)) {
+      seenOutNames.add(low);
+      return { outName: colName, selectExpr: `${alias}.${colName}` };
+    }
+    let candidate = `${alias}_${colName}`;
+    let suffix = 2;
+    while (seenOutNames.has(candidate.toLowerCase())) {
+      candidate = `${alias}_${colName}_${suffix++}`;
+    }
+    seenOutNames.add(candidate.toLowerCase());
+    return { outName: candidate, selectExpr: `${alias}.${colName} AS ${candidate}` };
+  };
+
+  const resolveForTable = (tableObj, alias) => {
+    const tKey = getTableKey(tableObj);
+    const requested = selectedColsByTable.get(tKey) || [];
+    if (requested.length === 0) return [];
+    const catalogCols = getTableColumns(tableObj, catalogData);
+    const catalogLowerMap = new Map(catalogCols.map(c => [c.toLowerCase(), c]));
+    const seenReq = new Set();
+    const result = [];
+    for (const rawCol of requested) {
+      const low = String(rawCol).toLowerCase();
+      if (!low || seenReq.has(low)) continue;
+      seenReq.add(low);
+      if (excludedSet.has(low)) continue;
+      const canonical = catalogCols.length > 0 ? catalogLowerMap.get(low) : String(rawCol);
+      if (canonical) {
+        result.push(allocateOutCol(alias, canonical));
+      }
+    }
+    return result;
+  };
+
+  return { allocateOutCol, resolveForTable };
+}
+
+/**
+ * Вычисляет активные таблицы для режима выбора конкретных полей:
  * оставляет таблицы с выбранными полями, INNER JOIN фильтры, а также предков-мосты в Join Tree
  * и зависимости из условий JOIN.
  */
-export function resolveTimelineActiveTableKeys(plan, timelineColumns, catalogData) {
+export function resolveTimelineActiveTableKeys(plan, timelineColumns, catalogData, options = {}) {
   if (!plan || !plan.fromTable) return new Set();
+  const { allowTechnicalAndKeys = false } = options;
   const { fromTable, fromAlias, joinPlan = [], aliasMap = {} } = plan;
   const fromKey = getTableKey(fromTable);
-  const keyColSet = new Set(extractTimelineMasterKeyCols(plan, catalogData).map(k => k.toLowerCase()));
+  const keyColSet = allowTechnicalAndKeys
+    ? new Set()
+    : new Set(extractTimelineMasterKeyCols(plan, catalogData).map(k => k.toLowerCase()));
 
   const selectedColsByTable = new Map();
   if (timelineColumns && typeof timelineColumns === "object") {
     for (const [k, cols] of Object.entries(timelineColumns)) {
       if (Array.isArray(cols)) {
-        const filtered = cols.filter(c => {
-          const low = String(c).toLowerCase();
-          return !TECHNICAL_COLUMN_NAMES.has(low) && !keyColSet.has(low);
-        });
+        const filtered = allowTechnicalAndKeys
+          ? cols.filter(c => String(c).trim().length > 0)
+          : cols.filter(c => {
+              const low = String(c).toLowerCase();
+              return !TECHNICAL_COLUMN_NAMES.has(low) && !keyColSet.has(low);
+            });
         selectedColsByTable.set(k.toLowerCase(), filtered);
       }
     }
@@ -2250,7 +2316,15 @@ export function resolveTimelineActiveTableKeys(plan, timelineColumns, catalogDat
     joinByKey.set(jKey, j);
     if (j.alias) aliasToKey.set(j.alias.toLowerCase(), jKey);
 
-    const hasPickedCols = (selectedColsByTable.get(jKey) || []).length > 0;
+    const pickedRaw = selectedColsByTable.get(jKey) || [];
+    let hasPickedCols = pickedRaw.length > 0;
+    if (hasPickedCols && allowTechnicalAndKeys) {
+      const catalogCols = getTableColumns(j.table, catalogData);
+      if (catalogCols.length > 0) {
+        const catSet = new Set(catalogCols.map(c => c.toLowerCase()));
+        hasPickedCols = pickedRaw.some(c => catSet.has(String(c).toLowerCase()));
+      }
+    }
     const isInnerJoin = (j.joinType || "").toUpperCase() === "JOIN" || (j.joinType || "").toUpperCase() === "INNER JOIN";
     if (hasPickedCols || isInnerJoin) {
       neededKeys.add(jKey);
@@ -2373,12 +2447,7 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
   let selectedColsByTable = null;
 
   if (isCustomAttributeMode) {
-    selectedColsByTable = new Map();
-    for (const [k, cols] of Object.entries(timelineColumns)) {
-      if (Array.isArray(cols)) {
-        selectedColsByTable.set(k.toLowerCase(), cols.map(c => String(c)));
-      }
-    }
+    selectedColsByTable = buildSelectedColumnsMap(timelineColumns);
     const neededKeys = resolveTimelineActiveTableKeys(plan, timelineColumns, catalogData);
     effectiveJoinPlan = joinPlan.filter(j => neededKeys.has(getTableKey(j.table)));
     skippedJoinTables = joinPlan.filter(j => !neededKeys.has(getTableKey(j.table)));
@@ -2536,54 +2605,20 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
     lines.push("");
 
     // Разрешаем список выбранных колонок с защитой от дубликатов и конфликтов имен
-    const seenOutNames = new Set(fromKeyCols.map(k => k.toLowerCase()));
-    [
-      "source_system_id", "is_active", "is_deleted", "dwh_start_date", "dwh_end_date", "etl_process_id",
-      "_tl_valid_from", "_tl_valid_to", "_tl_source_system_id", "_tl_is_deleted", "_tl_is_new_interval", "_tl_island_id"
-    ].forEach(c => seenOutNames.add(c.toLowerCase()));
-
-    const allocateOutCol = (alias, colName) => {
-      const low = colName.toLowerCase();
-      if (!seenOutNames.has(low)) {
-        seenOutNames.add(low);
-        return { outName: colName, selectExpr: `${alias}.${colName}` };
-      }
-      // При явном выборе одноименных полей из разных таблиц — присваиваем безопасный алиас alias_col
-      let candidate = `${alias}_${colName}`;
-      let suffix = 2;
-      while (seenOutNames.has(candidate.toLowerCase())) {
-        candidate = `${alias}_${colName}_${suffix++}`;
-      }
-      seenOutNames.add(candidate.toLowerCase());
-      return { outName: candidate, selectExpr: `${alias}.${colName} AS ${candidate}` };
-    };
-
-    const resolveSelectedCols = (tableObj, alias) => {
-      const tKey = getTableKey(tableObj);
-      const requested = selectedColsByTable.get(tKey) || [];
-      if (requested.length === 0) return [];
-      const catalogCols = getTableColumns(tableObj, catalogData);
-      const catalogLowerMap = new Map(catalogCols.map(c => [c.toLowerCase(), c]));
-      const seenReq = new Set();
-      const result = [];
-      for (const rawCol of requested) {
-        const low = String(rawCol).toLowerCase();
-        if (seenReq.has(low)) continue;
-        seenReq.add(low);
-        if (TECHNICAL_COLUMN_NAMES.has(low) || keyColSet.has(low)) continue;
-        const canonical = catalogCols.length > 0 ? catalogLowerMap.get(low) : String(rawCol);
-        if (canonical) {
-          result.push(allocateOutCol(alias, canonical));
-        }
-      }
-      return result;
-    };
+    const { resolveForTable } = createSelectedColumnResolver(catalogData, selectedColsByTable, {
+      reservedOutNames: [
+        ...fromKeyCols,
+        "source_system_id", "is_active", "is_deleted", "dwh_start_date", "dwh_end_date", "etl_process_id",
+        "_tl_valid_from", "_tl_valid_to", "_tl_source_system_id", "_tl_is_deleted", "_tl_is_new_interval", "_tl_island_id"
+      ],
+      excludedColNames: [...TECHNICAL_COLUMN_NAMES, ...keyColSet]
+    });
 
     const fromKey = getTableKey(fromTable);
     const resolvedColsByKey = new Map();
-    resolvedColsByKey.set(fromKey, resolveSelectedCols(fromTable, fromAlias));
+    resolvedColsByKey.set(fromKey, resolveForTable(fromTable, fromAlias));
     for (const j of effectiveJoinPlan) {
-      resolvedColsByKey.set(getTableKey(j.table), resolveSelectedCols(j.table, j.alias));
+      resolvedColsByKey.set(getTableKey(j.table), resolveForTable(j.table, j.alias));
     }
 
     const trackedCols = [
@@ -2908,6 +2943,7 @@ export function generateSqlTemplate(tables, options = {}) {
     userSelectedParents = null,
     enableTimelineSlicing = false,
     timelineColumns = null,
+    selectedColumns = null,
     userTableFilters = null
   } = options;
 
@@ -2933,14 +2969,40 @@ export function generateSqlTemplate(tables, options = {}) {
     userSelectedParents
   });
 
+  const customColumnsSpec = (selectedColumns && typeof selectedColumns === "object")
+    ? selectedColumns
+    : ((timelineColumns && typeof timelineColumns === "object") ? timelineColumns : null);
+
   // Если включен режим Timeline Slicing и условия применимости соблюдены — генерируем хронологический шаблон
   if (enableTimelineSlicing && canApplyTimelineSlicing(tables, catalogData)) {
-    return generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalogData, timelineColumns, userTableFilters);
+    return generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalogData, customColumnsSpec, userTableFilters);
   }
   const { fromTable, fromAlias, joinPlan, explanations } = plan;
 
+  // В обычном режиме при выборе конкретных полей отбираем нужные колонки (с дедупликацией) и отбрасываем пустые LEFT JOIN-ветки
+  let effectiveJoinPlan = joinPlan;
+  let skippedJoinTables = [];
+  let customSelectExprs = null;
+
+  if (customColumnsSpec !== null) {
+    const selectedColsByTable = buildSelectedColumnsMap(customColumnsSpec);
+    const { resolveForTable } = createSelectedColumnResolver(catalogData, selectedColsByTable);
+    const neededKeys = resolveTimelineActiveTableKeys(plan, customColumnsSpec, catalogData, { allowTechnicalAndKeys: true });
+    const candJoinPlan = joinPlan.filter(j => neededKeys.has(getTableKey(j.table)));
+    const resolvedExprs = [
+      ...resolveForTable(fromTable, fromAlias),
+      ...candJoinPlan.flatMap(j => resolveForTable(j.table, j.alias))
+    ].map(r => r.selectExpr);
+
+    if (resolvedExprs.length > 0) {
+      effectiveJoinPlan = candJoinPlan;
+      skippedJoinTables = joinPlan.filter(j => !neededKeys.has(getTableKey(j.table)));
+      customSelectExprs = resolvedExprs;
+    }
+  }
+
   const { filterMap, cteBlocks, getSourceRef } = buildTableFilterContext(
-    [{ table: fromTable, alias: fromAlias }, ...joinPlan.map(j => ({ table: j.table, alias: j.alias }))],
+    [{ table: fromTable, alias: fromAlias }, ...effectiveJoinPlan.map(j => ({ table: j.table, alias: j.alias }))],
     userTableFilters,
     effectiveTargetDb
   );
@@ -2954,25 +3016,33 @@ export function generateSqlTemplate(tables, options = {}) {
 
   // 1. Блок SELECT
   lines.push("SELECT");
-  const allSelectTables = [
-    { table: fromTable, alias: fromAlias },
-    ...joinPlan.map(j => ({ table: j.table, alias: j.alias }))
-  ];
+  if (customSelectExprs) {
+    const selectLines = customSelectExprs.map((expr, idx) => {
+      const comma = idx === customSelectExprs.length - 1 ? "" : ",";
+      return `    ${expr}${comma}`;
+    });
+    lines.push(selectLines.join("\n"));
+  } else {
+    const allSelectTables = [
+      { table: fromTable, alias: fromAlias },
+      ...effectiveJoinPlan.map(j => ({ table: j.table, alias: j.alias }))
+    ];
 
-  const selectLines = allSelectTables.map((item, idx) => {
-    const isLast = idx === allSelectTables.length - 1;
-    const comma = isLast ? "" : ",";
-    return `    ${item.alias}.*${comma}`;
-  });
+    const selectLines = allSelectTables.map((item, idx) => {
+      const isLast = idx === allSelectTables.length - 1;
+      const comma = isLast ? "" : ",";
+      return `    ${item.alias}.*${comma}`;
+    });
 
-  lines.push(selectLines.join("\n"));
+    lines.push(selectLines.join("\n"));
+  }
 
   // 2. Блок FROM с поддержкой внешних таблиц (ext_*) и предфильтрующих CTE
   const fromFullName = getSourceRef(fromTable);
   lines.push(`FROM ${fromFullName} ${fromAlias}`);
 
   // 3. Блоки JOIN с поддержкой внешних таблиц (ext_*) и предфильтрующих CTE
-  for (const j of joinPlan) {
+  for (const j of effectiveJoinPlan) {
     const fullTarget = getSourceRef(j.table);
     const comment = j.sourceMart
       ? `/* Связь из ${j.sourceMart} */`
@@ -2992,6 +3062,12 @@ export function generateSqlTemplate(tables, options = {}) {
     lines.push("Примененные фильтры таблиц (WHERE):");
     for (const f of filterMap.values()) {
       lines.push(` * [${f.table.table} (${f.alias})]: ${f.cond}`);
+    }
+  }
+  if (skippedJoinTables.length > 0) {
+    lines.push("Пропущенные таблицы (не выбраны поля и нет зависимых связей):");
+    for (const sj of skippedJoinTables) {
+      lines.push(` * [${sj.table.table} (${sj.alias})]`);
     }
   }
   lines.push("Использованные источники связей:");

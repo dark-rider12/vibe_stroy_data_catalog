@@ -329,6 +329,8 @@ export function renderTreeCards(container, params) {
 
     // Навешиваем обработчики событий
     attachTreeCardsEvents(container, {
+      tree,
+      catalogData,
       onSetParent,
       onSetSource,
       onSetBase,
@@ -342,7 +344,7 @@ export function renderTreeCards(container, params) {
   }
 
   function attachTreeCardsEvents(container, callbacks) {
-    const { onSetParent, onSetSource, onSetBase, onRemove, onAddMissing, onInsertBridge, onToggleFilter, onChangeFilter, onClearFilter } = callbacks;
+    const { tree, catalogData, onSetParent, onSetSource, onSetBase, onRemove, onAddMissing, onInsertBridge, onToggleFilter, onChangeFilter, onClearFilter } = callbacks;
 
     // Изменение родителя
     container.querySelectorAll(".tb-parent-select").forEach(sel => {
@@ -406,6 +408,6 @@ export function renderTreeCards(container, params) {
       });
 
       // События WHERE-фильтров таблиц
-      attachTableFilterEvents(container, { onToggleFilter, onChangeFilter, onClearFilter });
+      attachTableFilterEvents(container, { onToggleFilter, onChangeFilter, onClearFilter, tree, catalogData });
     }
 

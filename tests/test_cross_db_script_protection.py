@@ -8,6 +8,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from generate_catalog import attach_sql_scripts, _extract_explicit_target_db, _extract_all_explicit_target_dbs
+import lineage.table_lineage as tl_mod
+import lineage.column_lineage as cl_mod
+from lineage.table_lineage import compute_table_lineage
 from lineage.column_lineage import compute_column_lineage
 
 
@@ -199,5 +202,137 @@ def test_cross_db_script_and_lineage_protection():
     print(f"✓ Тест test_cross_db_script_protection успешно пройден! (95KB CTE extract: {elapsed * 1000:.2f} мс)")
 
 
+def test_pre_ast_filtering_skips_parse_one():
+    """Проверяет, что несуществующие цели, public, чистый SELECT (в table_lineage) и конфликты БД не вызывают sqlglot.parse_one."""
+    catalog = {
+        "ods": {"core": {"src_tab": _make_table(("id", "ods_val"))}},
+        "dds": {
+            "core": {"live_tbl": _make_table(("id", "val"))},
+            "public": {"ignored_tbl": _make_table(("id", "val"))},
+        },
+        "dm": {"core": {"live_mart": _make_table(("id", "val"))}},
+    }
+
+    skipped_queries = [
+        # 1. Несуществующая таблица в SQL и метаданных
+        {
+            "source": "public.sql_inventory",
+            "db_name": "dds",
+            "target_schema": "core",
+            "target_table": "deleted_tbl",
+            "query": "CREATE TABLE dds.core.deleted_tbl AS SELECT id, ods_val AS val FROM ods.core.src_tab",
+        },
+        # 2. Таблица системной схемы public (не индексируется в lookup)
+        {
+            "source": "public.sql_inventory",
+            "db_name": "dds",
+            "target_schema": "public",
+            "target_table": "ignored_tbl",
+            "query": "INSERT INTO public.ignored_tbl SELECT id, ods_val FROM ods.core.src_tab",
+        },
+        # 3. Межбазовый конфликт: скрипт из dds пытается создать таблицу в ods
+        {
+            "source": "public.sql_inventory",
+            "db_name": "dds",
+            "target_schema": "core",
+            "target_table": "src_tab",
+            "query": "CREATE TABLE ods.core.src_tab AS SELECT id, 1 AS ods_val FROM ods.core.src_tab",
+        },
+        # 4. Чистый SELECT для отсутствующей таблицы
+        {
+            "source": "public.sql_inventory",
+            "db_name": "dm",
+            "target_schema": "core",
+            "target_table": "missing_select_tbl",
+            "query": "SELECT id, ods_val AS val FROM ods.core.src_tab",
+        },
+    ]
+
+    valid_queries = [
+        # Валидный INSERT c предшествующим temp CREATE TABLE
+        {
+            "source": "public.sql_inventory",
+            "db_name": "dds",
+            "target_schema": "core",
+            "target_table": "live_tbl",
+            "query": "CREATE TABLE pg_temp.tmp_stage AS SELECT 1; CREATE TABLE dds.core.live_tbl AS SELECT id, 'INSERT INTO ods.core.src_tab' AS val FROM ods.core.src_tab;",
+        },
+        # Чистый SELECT с существующей мета-целью (валиден для column_lineage, пропускается до AST в table_lineage)
+        {
+            "source": "public.sql_inventory",
+            "db_name": "dm",
+            "target_schema": "core",
+            "target_table": "live_mart",
+            "query": "SELECT id, val FROM dds.core.live_tbl",
+        },
+    ]
+
+    orig_tl_parse_one = tl_mod.sqlglot.parse_one
+    orig_cl_parse_one = cl_mod.sqlglot.parse_one
+    tl_calls = 0
+    cl_calls = 0
+
+    def spy_tl_parse_one(*args, **kwargs):
+        nonlocal tl_calls
+        tl_calls += 1
+        return orig_tl_parse_one(*args, **kwargs)
+
+    def spy_cl_parse_one(*args, **kwargs):
+        nonlocal cl_calls
+        cl_calls += 1
+        return orig_cl_parse_one(*args, **kwargs)
+
+    try:
+        # Проверяем, что для 4 мусорных запросов parse_one НЕ вызывается ни в table_lineage, ни в column_lineage
+        tl_mod.sqlglot.parse_one = spy_tl_parse_one
+        cl_mod.sqlglot.parse_one = spy_cl_parse_one
+
+        compute_table_lineage(catalog, skipped_queries)
+        assert tl_calls == 0, f"Ожидалось 0 вызовов parse_one в table_lineage для пропущенных запросов, получено: {tl_calls}"
+
+        compute_column_lineage(catalog, skipped_queries)
+        assert cl_calls == 0, f"Ожидалось 0 вызовов parse_one в column_lineage для пропущенных запросов, получено: {cl_calls}"
+
+        # Проверяем чистый SELECT на live_mart: table_lineage не тратит parse_one (т.к. нет CREATE/INSERT),
+        # а column_lineage успешно строит происхождение колонок!
+        tl_calls = 0
+        compute_table_lineage(catalog, [valid_queries[1]])
+        assert tl_calls == 0, f"table_lineage не должен парсить чистый SELECT без CREATE/INSERT! Вызовов: {tl_calls}"
+
+        # Проверяем валидные сценарии (строковый литерал 'INSERT INTO ods.core.src_tab' НЕ ломает валидный CREATE)
+        # Также проверяем _analyze_single_query_lineage напрямую с подсчётом вызовов в этом процессе
+        orig_workers_cpu = cl_mod.os.cpu_count
+        cl_mod.os.cpu_count = lambda: 1  # однопоточный режим, чтобы spy в текущем процессе посчитал реальные вызовы
+        try:
+            cl_calls = 0
+            compute_column_lineage(catalog, [valid_queries[1]])
+            assert cl_calls > 0, "column_lineage обязан распарсить валидный SELECT для существующей таблицы live_mart"
+            assert "dds.core.live_tbl" in [
+                s["source_table"] for s in catalog["dm"]["core"]["live_mart"]["column_lineage"]["val"]["sources"]
+            ], "Lineage для live_mart из SELECT не построился!"
+
+            # Литерал 'INSERT INTO ods.core.src_tab' внутри SELECT не должен триггерить межбазовый конфликт
+            cl_mod._init_column_lineage_worker(
+                {"ods.core.src_tab": ("ods", "core", "src_tab"), "dds.core.live_tbl": ("dds", "core", "live_tbl")},
+                {}, "", {"ods.core.src_tab": ["id", "ods_val"], "dds.core.live_tbl": ["id", "val"]}
+            )
+            t_res, col_lin, warn = cl_mod._analyze_single_query_lineage({
+                "db_name": "dds",
+                "target_schema": "core",
+                "target_table": "live_tbl",
+                "query": "CREATE TABLE dds.core.live_tbl AS SELECT id, 'INSERT INTO ods.core.src_tab' AS val FROM ods.core.src_tab",
+            })
+            assert warn is None and t_res == "dds.core.live_tbl" and "val" in col_lin, \
+                f"Строковый литерал не должен срабатывать как межбазовый конфликт! warn={warn}"
+        finally:
+            cl_mod.os.cpu_count = orig_workers_cpu
+    finally:
+        tl_mod.sqlglot.parse_one = orig_tl_parse_one
+        cl_mod.sqlglot.parse_one = orig_cl_parse_one
+
+    print("✓ Тест test_pre_ast_filtering_skips_parse_one успешно пройден!")
+
+
 if __name__ == "__main__":
     test_cross_db_script_and_lineage_protection()
+    test_pre_ast_filtering_skips_parse_one()

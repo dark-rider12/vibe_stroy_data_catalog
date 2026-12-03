@@ -10,9 +10,12 @@ import sqlglot
 from sqlglot.lineage import lineage
 from sqlglot import exp
 from sqlglot.optimizer.qualify import qualify
-from lineage.table_lineage import _get_table_id
-
-_DOLLAR_TAG_RE = re.compile(r"\$([a-zA-Z0-9_]*)\$")
+from lineage.table_lineage import (
+    _get_table_id,
+    _strip_sql_comments,
+    _build_lookup_meta,
+    _prefilter_query_before_ast,
+)
 
 
 def _node_to_expr(node) -> str:
@@ -45,110 +48,6 @@ def _node_to_expr(node) -> str:
         return node.sql(dialect='postgres')
     except Exception:
         return str(node)
-
-
-def _strip_sql_comments(sql: str) -> str:
-    """
-    Удаляет однострочные (--) и многострочные (/* */) комментарии из SQL,
-    поддерживает вложенные блочные комментарии PostgreSQL (/* ... /* ... */ ... */)
-    и удаляет осиротевшие маркеры '*/', сохраняя строковые литералы и структуру строк.
-    """
-    if not sql:
-        return ""
-    if "--" not in sql and "/*" not in sql and "*/" not in sql:
-        return sql
-    result = []
-    i = 0
-    length = len(sql)
-    in_single_quote = False
-    in_double_quote = False
-    in_dollar_quote = False
-    dollar_tag = ""
-    in_line_comment = False
-    block_comment_depth = 0
-
-    while i < length:
-        char = sql[i]
-        next_char = sql[i + 1] if i + 1 < length else ""
-
-        # Внутри строчного комментария --
-        if in_line_comment:
-            if char in "\r\n":
-                in_line_comment = False
-                result.append(char)
-            i += 1
-            continue
-
-        # Внутри блочного комментария /* ... */ (с учётом вложенности в PostgreSQL)
-        if block_comment_depth > 0:
-            if char == "/" and next_char == "*":
-                block_comment_depth += 1
-                i += 2
-            elif char == "*" and next_char == "/":
-                block_comment_depth -= 1
-                i += 2
-            else:
-                if char in "\r\n":
-                    result.append(char)  # сохраняем перевод строки для точности
-                i += 1
-            continue
-
-        # Проверка dollar-quoted strings: $tag$...$tag$ или $$...$$
-        if not in_single_quote and not in_double_quote and not in_dollar_quote:
-            if char == "$":
-                m = _DOLLAR_TAG_RE.match(sql, i)
-                if m:
-                    dollar_tag = m.group(0)
-                    in_dollar_quote = True
-                    result.append(dollar_tag)
-                    i += len(dollar_tag)
-                    continue
-        elif in_dollar_quote:
-            if sql.startswith(dollar_tag, i):
-                result.append(dollar_tag)
-                i += len(dollar_tag)
-                in_dollar_quote = False
-                dollar_tag = ""
-                continue
-            result.append(char)
-            i += 1
-            continue
-
-        # Начало/конец комментариев (вне строк)
-        if not in_single_quote and not in_double_quote and not in_dollar_quote:
-            if char == "-" and next_char == "-":
-                in_line_comment = True
-                i += 2
-                continue
-            if char == "/" and next_char == "*":
-                block_comment_depth = 1
-                i += 2
-                continue
-            if char == "*" and next_char == "/":
-                # Осиротевший закрывающий маркер '*/' (например, когда '/*' был закомментирован '-- /*')
-                i += 2
-                continue
-
-        result.append(char)
-
-        # Обработка строк в одинарных кавычках
-        if char == "'" and not in_double_quote and not in_dollar_quote:
-            if in_single_quote and next_char == "'":
-                result.append(next_char)
-                i += 2
-                continue
-            in_single_quote = not in_single_quote
-        # Обработка строк в двойных кавычках
-        elif char == '"' and not in_single_quote and not in_dollar_quote:
-            if in_double_quote and next_char == '"':
-                result.append(next_char)
-                i += 2
-                continue
-            in_double_quote = not in_double_quote
-
-        i += 1
-
-    return "".join(result)
 
 
 def _get_union_selects(node) -> list:
@@ -586,6 +485,7 @@ def _init_column_lineage_worker(lookup: dict, schema_dict: dict, schema_lookahea
 
     _COLUMN_LINEAGE_WORKER_CTX = {
         "lookup": lookup,
+        "lookup_meta": _build_lookup_meta(lookup),
         "schema_lookahead": schema_lookahead,
         "table_columns_map": table_columns_map,
         "sqlglot_schema": sqlglot_schema,
@@ -599,6 +499,7 @@ def _analyze_single_query_lineage(item: dict) -> tuple:
     """
     global _COLUMN_LINEAGE_WORKER_CTX
     lookup = _COLUMN_LINEAGE_WORKER_CTX["lookup"]
+    lookup_meta = _COLUMN_LINEAGE_WORKER_CTX.get("lookup_meta") or _build_lookup_meta(lookup)
     schema_lookahead = _COLUMN_LINEAGE_WORKER_CTX["schema_lookahead"]
     table_columns_map = _COLUMN_LINEAGE_WORKER_CTX["table_columns_map"]
     sqlglot_schema = _COLUMN_LINEAGE_WORKER_CTX["sqlglot_schema"]
@@ -618,6 +519,17 @@ def _analyze_single_query_lineage(item: dict) -> tuple:
         # защищает от сбоев sqlglot на непарных кавычках внутри комментариев,
         # кириллице и спецсимволах
         sql_clean = _strip_sql_comments(sql).strip()
+        should_skip, pre_warn = _prefilter_query_before_ast(
+            item,
+            sql_clean,
+            lookup,
+            lookup_meta,
+            require_dml_ddl=False,
+            allow_meta_fallback=True,
+        )
+        if should_skip:
+            return (None, None, pre_warn)
+
         parsed = None
         try:
             parsed = sqlglot.parse_one(sql_clean, read="postgres")
@@ -1311,24 +1223,48 @@ def compute_column_lineage(catalog: dict, sql_transformations: list[dict], exist
         schema_dict[db][schema][table] = cols
 
     schema_lookahead = _build_schema_lookahead(catalog)
+    lookup_meta = _build_lookup_meta(lookup)
 
-    # Фильтрация ручных справочников (ref_manual_*)
+    # Ранняя фильтрация до передачи в парсер/воркеры:
+    # 1) ручные справочники (ref_manual_*);
+    # 2) запросы с несуществующей в каталоге целью или межбазовым конфликтом (до sqlglot.parse_one).
     filtered_items = []
+    skipped_manual = 0
+    skipped_pre_ast = 0
     for item in sql_transformations:
         target_name = (item.get("target_table") or "").strip().lower()
         if target_name:
             t_short = target_name.split(".")[-1].strip(" \"'")
             if t_short.startswith("ref_manual_") or t_short == "ref_source_system":
+                skipped_manual += 1
                 continue
 
         sql = (item.get("query") or "").strip()
         if not sql:
+            skipped_pre_ast += 1
             continue
+
+        sql_clean = _strip_sql_comments(sql).strip()
+        should_skip, pre_warn = _prefilter_query_before_ast(
+            item,
+            sql_clean,
+            lookup,
+            lookup_meta,
+            require_dml_ddl=False,
+            allow_meta_fallback=True,
+        )
+        if should_skip:
+            if pre_warn:
+                print(pre_warn)
+            skipped_pre_ast += 1
+            continue
+
         filtered_items.append(item)
 
-    skipped = total_queries - len(filtered_items)
-    if skipped > 0:
-        print(f"   - Отфильтровано {skipped} ручных справочников ref_manual_* (к обработке: {len(filtered_items)})")
+    if skipped_manual > 0:
+        print(f"   - Отфильтровано {skipped_manual} ручных справочников ref_manual_*")
+    if skipped_pre_ast > 0:
+        print(f"   - Отсечено до парсинга (нет цели в каталоге / конфликт БД): {skipped_pre_ast} (к обработке: {len(filtered_items)})")
 
     num_items = len(filtered_items)
     cpu_cores = os.cpu_count() or 1
