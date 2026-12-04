@@ -16,5 +16,6 @@
     "sandbox_3",
     "core"
   ],
-  "output_file": "dist/index.html"
+  "output_file": "dist/index.html",
+  "logo_file": "logo.png"
 }

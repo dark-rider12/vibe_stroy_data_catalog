@@ -1,8 +1,8 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="sidebar" id="sidebar">
-    <div class="sidebar-header">
-        <img src="static/logo.png" class="sidebar-logo" alt="Логотип">
+    <div class="sidebar-header{% if is_banner_logo %} sidebar-header--banner{% endif %}">
+        <img src="static/logo.png?v={{ build_version }}" class="sidebar-logo{% if is_banner_logo %} sidebar-logo--banner{% endif %}" alt="Логотип">
     </div>
     <div class="sidebar-content"> <a href="#home" class="home-btn">🏠&nbsp;<span class="tree-title" data-title="Главная страница"></span></a>
         <div class="sidebar-search-sticky">
@@ -159,19 +159,6 @@
     </div>
 
     <div class="tb-drawer-body">
-        <!-- Зона сброса Drag & Drop -->
-        <div id="tb-dropzone" class="tb-dropzone">
-            <div class="tb-dropzone-inner">
-                <svg class="tb-dropzone-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                    <polyline points="17 8 12 3 7 8"></polyline>
-                    <line x1="12" y1="3" x2="12" y2="15"></line>
-                </svg>
-                <div class="tb-dropzone-text">Перетащите таблицы из левой панели сюда</div>
-                <div class="tb-dropzone-subtext">Зажмите ЛКМ на таблице в дереве и бросьте её в эту область</div>
-            </div>
-        </div>
-
         <!-- Список добавленных таблиц -->
         <div id="tb-tables-list" class="tb-tables-list"></div>
 

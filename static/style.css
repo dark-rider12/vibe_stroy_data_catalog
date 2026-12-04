@@ -174,12 +174,24 @@ body {
     gap: 8px;
 }
 
+.sidebar-header.sidebar-header--banner {
+    padding: 0;
+}
+
 /* Логотип приложения в шапке sidebar */
 .sidebar-logo {
     max-width: 170px;
     max-height: 70px;
     object-fit: contain;
     display: block;
+}
+
+.sidebar-logo.sidebar-logo--banner {
+    width: 100%;
+    max-width: none;
+    height: 140px;
+    max-height: 140px;
+    object-fit: cover;
 }
 
 /* Кнопка сворачивания внутри сайдбара */

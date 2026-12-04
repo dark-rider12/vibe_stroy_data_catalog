@@ -18,7 +18,11 @@ DOCS_DIR = os.path.join(BASE_DIR, "docs")
 # Изменяй только здесь — всё остальное автоматически применится.
 HIDDEN_SCHEMAS = {"public"}
 
-def generate_html(catalog_data: dict, output_file: str, source_system_map: dict = None):
+# Активный логотип в корне проекта ("logo_new_year.webp" — новогодний, "logo.png" — стандартный).
+# Может переопределяться полем "logo_file" в config_catalog_gemini.json.
+DEFAULT_LOGO_FILE = "logo_new_year.webp"
+
+def generate_html(catalog_data: dict, output_file: str, source_system_map: dict = None, logo_file: str = None):
     print("Подготовка шаблонов и данных для рендеринга...")
 
     # Настраиваем Jinja2 окружение
@@ -62,6 +66,13 @@ def generate_html(catalog_data: dict, output_file: str, source_system_map: dict 
     catalog_json_string = json.dumps(catalog_data, ensure_ascii=False)
     hidden_schemas_json_string = json.dumps(list(HIDDEN_SCHEMAS))
 
+    # Определяем активный логотип заранее, чтобы передать режим баннера в шаблон
+    chosen_logo = os.path.basename((logo_file or "").strip()) or DEFAULT_LOGO_FILE
+    logo_path = os.path.join(BASE_DIR, chosen_logo)
+    if not os.path.exists(logo_path):
+        logo_path = os.path.join(BASE_DIR, "logo.png")
+    is_banner_logo = os.path.exists(logo_path) and os.path.basename(logo_path) != "logo.png"
+
     # Рендерим основной шаблон index.html (без встроенного JSON)
     template = env.get_template("index.html")
     now = datetime.now()
@@ -72,6 +83,7 @@ def generate_html(catalog_data: dict, output_file: str, source_system_map: dict 
         welcome_html=welcome_html,
         build_time=now.strftime("%d.%m.%Y %H:%M"),
         build_version=now.strftime("%Y%m%d%H%M%S"),
+        is_banner_logo=is_banner_logo,
     )
 
     # Определяем директорию для выходного файла
@@ -107,12 +119,12 @@ def generate_html(catalog_data: dict, output_file: str, source_system_map: dict 
         os.makedirs(static_output_dir, exist_ok=True)
         shutil.copy2(js_path, os.path.join(static_output_dir, "main.js"))
     
-    # Копируем логотип в static/
-    logo_path = os.path.join(BASE_DIR, "logo.png")
+    # Копируем активный логотип в static/logo.png
     if os.path.exists(logo_path):
         static_output_dir = os.path.join(output_dir, "static")
         os.makedirs(static_output_dir, exist_ok=True)
         shutil.copy2(logo_path, os.path.join(static_output_dir, "logo.png"))
+        print(f"  Логотип скопирован: {os.path.basename(logo_path)} -> static/logo.png")
 
     print("Генерация финального HTML файла...")
     with open(output_file, "w", encoding="utf-8") as f:

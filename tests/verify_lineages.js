@@ -19,6 +19,11 @@ import {
   getEdgeEY,
   renderEdges,
 } from "../src/lineage/tableLineageEdges.js";
+import {
+  VNODE_HEIGHT,
+  VNODE_MARGIN_TOP,
+  VNODE_MARGIN_BOTTOM,
+} from "../src/lineage/tableLineageConstants.js";
 import { sanitizeId } from "../src/utils/helpers.js";
 
 // Загрузка catalog.js с реальными метаданными
@@ -112,23 +117,27 @@ export async function testTableLineage(selectedNodeId, verbose = false) {
   );
 
   for (let i = 0; i <= maxLayer; i++) {
-    domColumns[i] = [];
-    let curY = 0;
+    const col = [];
+    domColumns[i] = col;
+    let curY = 100;
     (optLayers[i] || []).forEach((n) => {
+      const idx = col.length;
       const isVirtual = n.startsWith("vnode-");
-      let h = 40;
-      if (!isVirtual) {
-        const padV = getNodePaddingV(n, nodeInDegree, nodeOutDegree);
-        h = padV * 2 + 16;
-      } else {
-        h = 32; // Высота виртуального узла 32px
-      }
+      const h = isVirtual
+        ? VNODE_HEIGHT
+        : getNodePaddingV(n, nodeInDegree, nodeOutDegree) * 2 + 18;
+      const baseMt = isVirtual ? VNODE_MARGIN_TOP : 0;
+      const baseMb = isVirtual ? VNODE_MARGIN_BOTTOM : 0;
       const el = {
         nodeId: n,
         layer: i,
-        baseTop: curY,
+        baseTop: curY + baseMt,
         get offsetTop() {
-          return this.baseTop + (parseFloat(this.style.marginTop || 0) || 0);
+          let cascadeShift = 0;
+          for (let k = 0; k <= idx; k++) {
+            cascadeShift += parseFloat(col[k].style.marginTop || 0) || 0;
+          }
+          return this.baseTop + cascadeShift;
         },
         offsetHeight: h,
         offsetWidth: isVirtual ? 0 : 160,
@@ -143,13 +152,13 @@ export async function testTableLineage(selectedNodeId, verbose = false) {
       };
       el.id = `lnode-${sanitizeId(n)}-${unique_id}`;
       domElements[el.id] = el;
-      domColumns[i].push(el);
-      // margin 5+5=10px для vnode, плюс стандартный flex gap 35px между карточками
-      curY += h + (isVirtual ? 10 : 0) + 35;
+      col.push(el);
+      // Реальная геометрия flexbox-колонки: gap 35px + высота узла + отступы vnode
+      curY += h + baseMt + baseMb + 35;
     });
 
-    const parent = { children: domColumns[i] };
-    domColumns[i].forEach((el) => (el.parentElement = parent));
+    const parent = { children: col };
+    col.forEach((el) => (el.parentElement = parent));
   }
 
   global.document.getElementById = (id) => domElements[id] || null;

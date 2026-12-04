@@ -8,6 +8,14 @@ import {
   BUNDLE_SPACING,
   MIN_GAP,
   MIN_GAP_23,
+  MIN_GAP_VV,
+  MIN_GAP_RV,
+  MIN_GAP_VNODE_SHIFT,
+  MIN_GAP_SOURCE,
+  MAX_SOURCE_DOWN_SHIFT,
+  VNODE_ALIGN_OFFSET,
+  OVERFLOW_SHIFT_THRESHOLD,
+  OVERFLOW_MARGIN_THRESHOLD,
   BEND_TOLERANCE,
   MAX_ALIGN_OFFSET,
   CHANNEL_PADDING,
@@ -101,28 +109,45 @@ export function getPortY(r, port, isVirtualNode) {
 export function shiftWithGap(el, delta, minGap = MIN_GAP_23, rule = "Shift") {
   if (!el || !delta) return false;
   const newTop = el.offsetTop + delta;
-  let above = null;
+  let aboveReal = null;
+  let aboveVirtual = null;
   const parent = el.parentElement;
   if (parent) {
     Array.from(parent.children).forEach((sib) => {
       if (sib === el) return;
-      if (sib.classList.contains("ln-virtual")) return;
       if (sib.offsetTop < el.offsetTop) {
-        if (!above || sib.offsetTop > above.offsetTop) above = sib;
+        if (sib.classList.contains("ln-virtual")) {
+          if (!aboveVirtual || sib.offsetTop > aboveVirtual.offsetTop) aboveVirtual = sib;
+        } else {
+          if (!aboveReal || sib.offsetTop > aboveReal.offsetTop) aboveReal = sib;
+        }
       }
     });
   }
   const curMargin = parseFloat(el.style.marginTop || 0) || 0;
-  // При сдвиге вверх (delta < 0) проверяем чтобы не наехать на соседа сверху.
-  // Для первого элемента в слое (above === null) разрешаем подтяжку вверх
-  // до -32px благодаря padding: 100px холста.
+  // При сдвиге вверх (delta < 0) проверяем чтобы не наехать на соседа сверху (реального и виртуального).
+  // Для первого элемента в слое разрешаем подтяжку вверх до -32px благодаря padding: 100px холста.
   if (delta < 0) {
-    if (!above && curMargin + delta < -32) {
+    if (!aboveReal && !aboveVirtual && curMargin + delta < -32) {
       logShift(rule, el.id, delta, minGap, false, "first in column: margin < -32px");
       return false;
     }
-    if (above && newTop < above.offsetTop + above.offsetHeight + minGap) {
+    if (aboveReal && newTop < aboveReal.offsetTop + aboveReal.offsetHeight + minGap) {
       logShift(rule, el.id, delta, minGap, false, `above neighbor gap < ${minGap}px`);
+      return false;
+    }
+    if (
+      aboveVirtual &&
+      newTop < aboveVirtual.offsetTop + aboveVirtual.offsetHeight + MIN_GAP_VNODE_SHIFT
+    ) {
+      logShift(
+        rule,
+        el.id,
+        delta,
+        MIN_GAP_VNODE_SHIFT,
+        false,
+        `above virtual gap < ${MIN_GAP_VNODE_SHIFT}px`,
+      );
       return false;
     }
   }
@@ -189,9 +214,10 @@ export function applyPhase2Layout(layers, maxLayer, unique_id, neighborsLeft, in
 
           const diff = pPortY - cPortY;
           const curMargin = parseFloat(cEl.style.marginTop || 0) || 0;
+          const maxOffset = node.startsWith("vnode-") ? VNODE_ALIGN_OFFSET : MAX_ALIGN_OFFSET;
           const clamped = Math.max(
-            -MAX_ALIGN_OFFSET,
-            Math.min(MAX_ALIGN_OFFSET, curMargin + diff)
+            -maxOffset,
+            Math.min(maxOffset, curMargin + diff)
           );
           cEl.style.marginTop = clamped + "px";
           logShift("Phase2.1", cEl.id, clamped - curMargin, 0, true, `align to ${primaryParent}`);
@@ -216,10 +242,18 @@ export function applyPhase2Layout(layers, maxLayer, unique_id, neighborsLeft, in
       for (let j = 1; j < layerNodes.length; j++) {
         const prev = layerNodes[j - 1];
         const curr = layerNodes[j];
+        const prevIsVirtual = prev.classList.contains("ln-virtual");
+        const currIsVirtual = curr.classList.contains("ln-virtual");
+        const reqGap =
+          prevIsVirtual && currIsVirtual
+            ? MIN_GAP_VV
+            : prevIsVirtual || currIsVirtual
+              ? MIN_GAP_RV
+              : MIN_GAP;
         const prevBottom = prev.offsetTop + prev.offsetHeight;
         const currTop = curr.offsetTop;
-        if (currTop < prevBottom + MIN_GAP) {
-          const overlap = prevBottom + MIN_GAP - currTop;
+        if (currTop < prevBottom + reqGap) {
+          const overlap = prevBottom + reqGap - currTop;
           const curMargin = parseFloat(curr.style.marginTop || 0) || 0;
           curr.style.marginTop = curMargin + overlap + "px";
         }
@@ -261,11 +295,11 @@ export function applyPhase2Layout(layers, maxLayer, unique_id, neighborsLeft, in
       .slice()
       .sort((a, b) => a.sourceEl.offsetTop - b.sourceEl.offsetTop)
       .forEach((p) => {
-        // Ограничиваем чрезмерный разрыв слоя при сдвиге источника (не более 48px),
-        // передавая остаток в TargetFallback для сбалансированного выравнивания
-        const allowedDelta = p.delta > 0 ? Math.min(48, p.delta) : p.delta;
-        if (shiftWithGap(p.sourceEl, allowedDelta, 4, "Rule2.3:Source")) {
-          p.sourceMoved = Math.abs(allowedDelta - p.delta) < BEND_TOLERANCE;
+        // Не опускаем источник Слоя 0 вниз в Rule 2.3 (чтобы не разрывать Слой 0 и
+        // не усиливать flex-каскад перед Rule 18) — цель подтянется в TargetFallback / Rule 18.
+        if (p.delta > 0) return;
+        if (shiftWithGap(p.sourceEl, p.delta, MIN_GAP_SOURCE, "Rule2.3:Source")) {
+          p.sourceMoved = true;
         }
       });
 
@@ -324,95 +358,138 @@ export function alignStraightTopIncomingEdges(
       return `${a.source}->${a.target}`.localeCompare(`${b.source}->${b.target}`);
     });
 
+  const getLayerBottom = (li) => {
+    let maxBottom = 0;
+    (layers[li] || []).forEach((n) => {
+      const r = freshRect(n);
+      if (r && r.bottom > maxBottom) maxBottom = r.bottom;
+    });
+    return maxBottom;
+  };
+
+  const canShiftTarget = (li, shiftAmt, prevLayerBottom) => {
+    if (shiftAmt <= OVERFLOW_SHIFT_THRESHOLD) return true;
+    return getLayerBottom(li) + shiftAmt <= prevLayerBottom + OVERFLOW_MARGIN_THRESHOLD;
+  };
+
   const shiftedCards = new Set();
-  for (let li = 1; li <= maxLayer; li++) {
-    const colNodes = layers[li];
-    if (!colNodes) continue;
-    for (const node of colNodes) {
-      if (node.startsWith("vnode-")) continue;
-      const insAll = inEdgesMap.get(node) || [];
-      if (insAll.length === 0) continue;
-      const tR = freshRect(node);
-      if (!tR) continue;
-      const sortedIns = sortEdgesBySide(insAll, false);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let li = 1; li <= maxLayer; li++) {
+      const colNodes = layers[li];
+      if (!colNodes) continue;
+      const prevLayerBottom = getLayerBottom(li - 1);
 
-      const topE = sortedIns[0];
-      if (!topE) continue;
-      const topIdx = 0;
-      let S = topE.source;
-      const isTransit = S.startsWith("vnode-");
-      let realFirstEdge = topE;
-      if (isTransit) {
-        let curr = topE;
-        while (S.startsWith("vnode-")) {
-          const ins = inEdgesMap.get(S) || [];
-          if (ins.length === 0) break;
-          curr = ins[0];
-          S = curr.source;
+      for (const node of colNodes) {
+        if (node.startsWith("vnode-")) continue;
+        const insAll = inEdgesMap.get(node) || [];
+        if (insAll.length === 0) continue;
+        const tR = freshRect(node);
+        if (!tR) continue;
+        const sortedIns = sortEdgesBySide(insAll, false);
+
+        const topE = sortedIns[0];
+        if (!topE) continue;
+        const topIdx = 0;
+        let S = topE.source;
+        const isTransit = S.startsWith("vnode-");
+        let realFirstEdge = topE;
+        if (isTransit) {
+          let curr = topE;
+          while (S.startsWith("vnode-")) {
+            const ins = inEdgesMap.get(S) || [];
+            if (ins.length === 0) break;
+            curr = ins[0];
+            S = curr.source;
+          }
+          realFirstEdge = curr;
         }
-        realFirstEdge = curr;
-      }
-      if (S.startsWith("vnode-")) continue;
+        if (S.startsWith("vnode-")) continue;
 
-      const sR = freshRect(S);
-      if (!sR) continue;
-      const topPortY = getPortY(tR, { idx: topIdx, count: sortedIns.length }, false);
-      const outs = outEdgesMap.get(S) || [];
-      const outsSorted = sortEdgesBySide(outs, true);
-      let srcPortY;
-      if (outsSorted.length <= 1) {
-        srcPortY = sR.top + sR.height / 2;
-      } else {
-        const outIdx = Math.max(0, outsSorted.indexOf(realFirstEdge));
-        srcPortY = getPortY(sR, { idx: outIdx, count: outsSorted.length }, false);
-      }
-      const tEl = elFor(node);
-      const srcEl = elFor(S);
-      if (!tEl) continue;
-
-      const delta = topPortY - srcPortY;
-      if (Math.abs(delta) < 0.5) {
-        shiftedCards.add(tEl);
-        if (srcEl) shiftedCards.add(srcEl);
-        continue;
-      }
-
-      if (isTransit) {
-        // Для транзитных цепочек: сдвигаем цель навстречу реальному источнику цепочки
-        if (!shiftedCards.has(tEl) && shiftWithGap(tEl, -delta, 4, "Rule18:TargetToTransitSource")) {
-          shiftedCards.add(tEl);
+        const sR = freshRect(S);
+        if (!sR) continue;
+        const topPortY = getPortY(tR, { idx: topIdx, count: sortedIns.length }, false);
+        const outs = outEdgesMap.get(S) || [];
+        const outsSorted = sortEdgesBySide(outs, true);
+        let srcPortY;
+        if (outsSorted.length <= 1) {
+          srcPortY = sR.top + sR.height / 2;
+        } else {
+          const outIdx = Math.max(0, outsSorted.indexOf(realFirstEdge));
+          srcPortY = getPortY(sR, { idx: outIdx, count: outsSorted.length }, false);
         }
-        continue;
-      }
+        const tEl = elFor(node);
+        const srcEl = elFor(S);
+        if (!tEl) continue;
 
-      const srcHasParents = (inEdgesMap.get(S) || []).length > 0;
-      if (outsSorted.length <= 1 && !srcHasParents) {
-        // Одиночный выход источника без родителей (Слой 0): пробуем сдвинуть source, fallback — target.
-        // Координаты рёбер не фиксируем до пересчёта итоговых rects и buildFinalPorts,
-        // чтобы fallback или каскадные flex-сдвиги не оторвали ребро от карточки.
-        if (
-          srcEl &&
-          !shiftedCards.has(srcEl) &&
-          shiftWithGap(srcEl, delta, 4, "Rule18:SingleOutSource")
-        ) {
-          shiftedCards.add(srcEl);
-          shiftedCards.add(tEl);
-        } else if (
-          !shiftedCards.has(tEl) &&
-          shiftWithGap(tEl, -delta, 4, "Rule18:SingleOutTargetFallback")
-        ) {
+        const delta = topPortY - srcPortY;
+        if (Math.abs(delta) < 0.5) {
           shiftedCards.add(tEl);
           if (srcEl) shiftedCards.add(srcEl);
+          continue;
         }
-      } else {
-        // Промежуточный узел (есть родители) или Fan-out:
-        // Двигаем только цель (target), чтобы не ломать входящие связи источника
-        if (
-          !shiftedCards.has(tEl) &&
-          shiftWithGap(tEl, -delta, 4, "Rule18:TargetToSource")
-        ) {
-          shiftedCards.add(tEl);
-          if (srcEl) shiftedCards.add(srcEl);
+        // На втором проходе выполняем только мелкую доводку (<= MAX_ALIGN_OFFSET) после смены порядка портов
+        if (pass > 0 && Math.abs(delta) > MAX_ALIGN_OFFSET) continue;
+
+        const allowTarget = pass > 0 || !shiftedCards.has(tEl);
+        const allowSource = srcEl && (pass > 0 || !shiftedCards.has(srcEl));
+
+        if (isTransit) {
+          // Для транзитных цепочек: сдвигаем цель навстречу реальному источнику цепочки
+          if (
+            allowTarget &&
+            canShiftTarget(li, -delta, prevLayerBottom) &&
+            shiftWithGap(tEl, -delta, 4, "Rule18:TargetToTransitSource")
+          ) {
+            shiftedCards.add(tEl);
+          }
+          continue;
+        }
+
+        const srcHasParents = (inEdgesMap.get(S) || []).length > 0;
+        if (outsSorted.length <= 1 && !srcHasParents) {
+          if (delta > 0) {
+            // Цель ниже источника Слоя 0: сначала подтягиваем цель вверх в свободное место
+            // (компенсируя flex-каскад), источник Слоя 0 опускаем только в пределах микроизлома.
+            if (allowTarget && shiftWithGap(tEl, -delta, 4, "Rule18:SingleOutTargetPullUp")) {
+              shiftedCards.add(tEl);
+              if (srcEl) shiftedCards.add(srcEl);
+            } else if (
+              allowSource &&
+              delta <= MAX_SOURCE_DOWN_SHIFT &&
+              shiftWithGap(srcEl, delta, MIN_GAP_SOURCE, "Rule18:SingleOutSource")
+            ) {
+              shiftedCards.add(srcEl);
+              shiftedCards.add(tEl);
+            }
+          } else {
+            // Цель выше источника Слоя 0: сдвигаем источник вверх (сохраняя зазор MIN_GAP_SOURCE),
+            // fallback — опускаем цель вниз с защитой от переполнения колонки.
+            if (
+              allowSource &&
+              shiftWithGap(srcEl, delta, MIN_GAP_SOURCE, "Rule18:SingleOutSource")
+            ) {
+              shiftedCards.add(srcEl);
+              shiftedCards.add(tEl);
+            } else if (
+              allowTarget &&
+              canShiftTarget(li, -delta, prevLayerBottom) &&
+              shiftWithGap(tEl, -delta, 4, "Rule18:SingleOutTargetFallback")
+            ) {
+              shiftedCards.add(tEl);
+              if (srcEl) shiftedCards.add(srcEl);
+            }
+          }
+        } else {
+          // Промежуточный узел (есть родители) или Fan-out:
+          // Двигаем только цель (target), чтобы не ломать входящие связи источника
+          if (
+            allowTarget &&
+            canShiftTarget(li, -delta, prevLayerBottom) &&
+            shiftWithGap(tEl, -delta, 4, "Rule18:TargetToSource")
+          ) {
+            shiftedCards.add(tEl);
+            if (srcEl) shiftedCards.add(srcEl);
+          }
         }
       }
     }

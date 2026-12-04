@@ -5,7 +5,12 @@ ROLE: Оркестратор графа зависимостей на уровн
 
 import { sanitizeId } from "../utils/helpers.js";
 import { initProgressBar } from "../ui/loadingBar.js";
-import { ICONS } from "./tableLineageConstants.js";
+import {
+  ICONS,
+  VNODE_HEIGHT,
+  VNODE_MARGIN_TOP,
+  VNODE_MARGIN_BOTTOM,
+} from "./tableLineageConstants.js";
 import { handleLineageClick, handleLineageContextMenu } from "./tableLineageHighlight.js";
 import {
   computeLayersAndVirtualNodes,
@@ -234,7 +239,7 @@ export async function renderLineageCore(
     layers[i].forEach((n) => {
       const nodeIdSafe = sanitizeId(n);
       if (n.startsWith("vnode-")) {
-        html += `<div class="ln-node ln-virtual" id="lnode-${nodeIdSafe}-${unique_id}" style="width:0; padding:0; border:none; visibility:hidden; height:32px; margin: 5px 0;"></div>`;
+        html += `<div class="ln-node ln-virtual" id="lnode-${nodeIdSafe}-${unique_id}" style="width:0; padding:0; border:none; visibility:hidden; height:${VNODE_HEIGHT}px; margin: ${VNODE_MARGIN_TOP}px 0 ${VNODE_MARGIN_BOTTOM}px 0;"></div>`;
       } else {
         const db = n.split(".")[0]?.toLowerCase() || "default";
         const schema = n.split(".")[1]?.toLowerCase() || "default";

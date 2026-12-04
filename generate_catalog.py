@@ -665,7 +665,12 @@ def main():
 
         t0 = time.perf_counter()
         print("6. Сборка статического сайта...")
-        generate_html(catalog, config["output_file"], source_system_map=source_system_details)
+        generate_html(
+            catalog,
+            config["output_file"],
+            source_system_map=source_system_details,
+            logo_file=config.get("logo_file"),
+        )
         print(f"   ✓ Выполнено за {time.perf_counter() - t0:.2f} сек.\n")
 
         total_elapsed = time.perf_counter() - total_start

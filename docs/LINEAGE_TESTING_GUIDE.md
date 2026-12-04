@@ -62,9 +62,9 @@ node tests/.run_test.cjs dm.core.account_card_overview dm.core.master_wide_join
 3. **Модель DOM (Mock Layout)**:
    Эмулирует структуру колонок `.lineage-layer` со стандартным CSS flexbox-поведением:
    - межэлементный flex-зазор `gap: 35px`;
-   - высота виртуальных узлов `32px` + margin `5px 0` ($42\text{px}$);
+   - компактные виртуальные узлы `VNODE_HEIGHT = 10px` с `margin: 0 0 -29px 0` (чистый шаг `16px`);
    - паддинги и высоты узлов в зависимости от связности (`getNodePaddingV`);
-   - динамический `offsetTop = baseTop + marginTop`.
+   - динамический `offsetTop = baseTop + cascadeShift` с учётом flex-каскада `marginTop`.
 4. **Аудит каждого ребра**:
    Раннер рассчитывает координаты для каждого ребра:
    $$\Delta = eY - sY$$
