@@ -3182,13 +3182,9 @@ export function generateSqlTemplate(tables, options = {}) {
   // 3. Блоки JOIN с поддержкой внешних таблиц (ext_*) и предфильтрующих CTE
   for (const j of effectiveJoinPlan) {
     const fullTarget = getSourceRef(j.table);
-    const comment = j.sourceMart
-      ? `/* Связь из ${j.sourceMart} */`
-      : (j.note ? `/* ${j.note} */` : "");
-
     const jt = j.joinType === "INNER JOIN" ? "JOIN" : j.joinType;
     lines.push(`${jt} ${fullTarget} ${j.alias}`);
-    lines.push(`    ON ${j.condition} ${comment}`.trimEnd());
+    lines.push(`    ON ${j.condition}`);
 
     if (isDdsScd2Dimension(j.table, catalogData)) {
       if (effectiveFilterIsActiveOnly) {
