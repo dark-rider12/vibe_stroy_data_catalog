@@ -18,7 +18,6 @@ import {
   TECHNICAL_COLUMN_NAMES
 } from "../utils/sqlJoinInference.js";
 import { copyText } from "../utils/helpers.js";
-import { renderTreeCards } from "./templateBuilderTreeCards.js";
 import { renderGraphView, drawGraphEdges } from "./templateBuilderGraphView.js";
 
 // ============================================================================
@@ -33,7 +32,6 @@ export const templateBuilderState = {
   userSelectedParents: {}, // Map<tableKey, parentTableKey> - пользовательский выбор родительской таблицы (ветвление JOIN)
   userTableFilters: {}, // Map<tableKey, string> - пользовательские WHERE-фильтры на таблицы
   expandedFilterKeys: {}, // Map<tableKey, boolean> - раскрытые строки фильтров в карточках
-  viewMode: "graph", // "graph" (Граф соединений) | "tree" (Древовидный список)
   graphViewTransform: { scale: 1, tx: 0, ty: 0, initialized: false },
   defaultJoinType: "LEFT JOIN",
   enableTimelineSlicing: false, // Режим нарезки временных интервалов SCD2
@@ -342,16 +340,6 @@ export function insertIntermediateTables({ parentKey, childKey, bridgeTables = [
   }
 
   return true;
-}
-
-/**
- * Переключает режим отображения структуры соединений (tree: Древовидный список | graph: Граф связей).
- * @param {string} mode - "tree" | "graph"
- */
-export function setTemplateViewMode(mode) {
-  if (mode !== "tree" && mode !== "graph") return;
-  templateBuilderState.viewMode = mode;
-  templateBuilderState.notify();
 }
 
 /**
@@ -1045,39 +1033,8 @@ export function renderTableList(container) {
 
   const tree = buildHierarchyTree(plan.fromTable, plan.joinPlan, plan.aliasMap);
   latestTreeNodesByKey = tree.nodesByKey || new Map();
-  const viewMode = templateBuilderState.viewMode || "graph";
 
-  // Рендерим панель переключения режима и контейнер для содержимого
-  container.innerHTML = `
-    <div class="tb-view-mode-bar">
-      <span class="tb-view-mode-title">Вид структуры:</span>
-      <div class="tb-view-mode-toggle" role="radiogroup" aria-label="Вид структуры соединений">
-        <label class="tb-view-mode-pill ${viewMode === 'graph' ? 'active' : ''}" title="Интерактивный граф-диаграмма связей">
-          <input type="radio" name="tb-view-mode" value="graph" ${viewMode === 'graph' ? 'checked' : ''} onchange="window.setTemplateViewMode('graph')">
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="9" y="3" width="6" height="4" rx="1"></rect>
-            <rect x="2" y="17" width="6" height="4" rx="1"></rect>
-            <rect x="16" y="17" width="6" height="4" rx="1"></rect>
-            <path d="M12 7v4M5 17v-2a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v2"></path>
-          </svg>
-          <span>Граф связей (схема)</span>
-        </label>
-        <label class="tb-view-mode-pill ${viewMode === 'tree' ? 'active' : ''}" title="Иерархический список карточек с отступами и ветвлением">
-          <input type="radio" name="tb-view-mode" value="tree" ${viewMode === 'tree' ? 'checked' : ''} onchange="window.setTemplateViewMode('tree')">
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="8" y1="6" x2="21" y2="6"></line>
-            <line x1="8" y1="12" x2="21" y2="12"></line>
-            <line x1="8" y1="18" x2="21" y2="18"></line>
-            <line x1="3" y1="6" x2="3.01" y2="6"></line>
-            <line x1="3" y1="12" x2="3.01" y2="12"></line>
-            <line x1="3" y1="18" x2="3.01" y2="18"></line>
-          </svg>
-          <span>Древовидный список</span>
-        </label>
-      </div>
-    </div>
-    <div id="tb-view-content" class="tb-view-content"></div>
-  `;
+  container.innerHTML = `<div id="tb-view-content" class="tb-view-content"></div>`;
 
   const viewContent = container.querySelector("#tb-view-content");
   if (!viewContent) return;
@@ -1111,15 +1068,10 @@ export function renderTableList(container) {
     onClearFilter: (tblKey) => clearTableFilter(tblKey)
   };
 
-  // Делегируем отрисовку соответствующему изолированному модулю
-  if (viewMode === "graph") {
-    renderGraphView(viewContent, callbacks);
-  } else {
-    renderTreeCards(viewContent, callbacks);
-  }
+  renderGraphView(viewContent, callbacks);
 }
 
-function renderOutput(container) {
+export function renderOutput(container) {
   if (!container) return;
   const sql = templateBuilderState.generatedSql;
 
@@ -1129,9 +1081,23 @@ function renderOutput(container) {
     return;
   }
 
+  const hasTodoSql = sql.includes("/* TODO");
+  const warningBannerHtml = hasTodoSql
+    ? `
+      <div class="tb-result-warning" role="alert">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2">
+          <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+          <line x1="12" y1="9" x2="12" y2="13"></line>
+          <line x1="12" y1="17" x2="12.01" y2="17"></line>
+        </svg>
+        <span><strong>Скрипт в таком виде не запустится:</strong> для части таблиц не найдены условия <code>ON</code> (<code>/* TODO */</code>). Укажите ключи вручную, выберите другую родительскую таблицу или добавьте промежуточную таблицу.</span>
+      </div>
+    `
+    : "";
+
   container.style.display = "block";
   container.innerHTML = `
-    <div class="tb-result-box">
+    <div class="tb-result-box ${hasTodoSql ? 'tb-result-box--warning' : ''}">
       <div class="tb-result-header">
         <div class="tb-result-title">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
@@ -1150,6 +1116,7 @@ function renderOutput(container) {
           </button>
         </div>
       </div>
+      ${warningBannerHtml}
       <pre class="tb-code-block" id="tb-sql-preview"><code>${escapeHtml(sql)}</code></pre>
     </div>
   `;
@@ -1525,6 +1492,11 @@ function updateBuilderUI() {
     renderTimelineAttributePanel(tlAttrRoot);
   }
 
+  const joinTypeRadios = document.querySelectorAll('input[name="tb-join-type"]');
+  joinTypeRadios.forEach((radio) => {
+    radio.checked = radio.value === templateBuilderState.defaultJoinType;
+  });
+
   const resultContainer = document.getElementById("tb-result-container");
   renderOutput(resultContainer);
 }
@@ -1589,15 +1561,18 @@ export function initTemplateBuilder() {
   // Инициализируем изменение ширины панели мышью (ползунок/ресайзер)
   initDrawerResizer();
 
-  const joinTypeSelect = document.getElementById("tb-join-type-select");
-  if (joinTypeSelect) {
-    joinTypeSelect.addEventListener("change", (e) => {
+  const joinTypeRadios = document.querySelectorAll('input[name="tb-join-type"]');
+  joinTypeRadios.forEach((radio) => {
+    radio.addEventListener("change", (e) => {
+      if (!e.target.checked) return;
       templateBuilderState.defaultJoinType = e.target.value;
       if (templateBuilderState.generatedSql) {
-        generateTemplateSql();
+        generateTemplateSql({ scrollToResult: false });
+      } else {
+        templateBuilderState.notify();
       }
     });
-  }
+  });
 
   const timelineCheckbox = document.getElementById("tb-timeline-checkbox");
   if (timelineCheckbox) {
@@ -1651,19 +1626,17 @@ export function initTemplateBuilder() {
   window.addEventListener("resize", () => {
     if (templateBuilderState.isOpen) {
       syncTemplateBuilderPosition();
-      if (templateBuilderState.viewMode === "graph") {
-        const viewContent = document.getElementById("tb-view-content");
-        if (viewContent) {
-          const plan = buildJoinPlan(templateBuilderState.selectedTables, {
-            catalogData: window.catalogData || null,
-            baseTableKey: templateBuilderState.baseTableKey,
-            defaultJoinType: templateBuilderState.defaultJoinType,
-            userSelectedSources: templateBuilderState.userSelectedSources,
-            userSelectedParents: templateBuilderState.userSelectedParents
-          });
-          const tree = buildHierarchyTree(plan.fromTable, plan.joinPlan, plan.aliasMap);
-          drawGraphEdges(viewContent, tree);
-        }
+      const viewContent = document.getElementById("tb-view-content");
+      if (viewContent) {
+        const plan = buildJoinPlan(templateBuilderState.selectedTables, {
+          catalogData: window.catalogData || null,
+          baseTableKey: templateBuilderState.baseTableKey,
+          defaultJoinType: templateBuilderState.defaultJoinType,
+          userSelectedSources: templateBuilderState.userSelectedSources,
+          userSelectedParents: templateBuilderState.userSelectedParents
+        });
+        const tree = buildHierarchyTree(plan.fromTable, plan.joinPlan, plan.aliasMap);
+        drawGraphEdges(viewContent, tree);
       }
     }
   });
@@ -1731,7 +1704,6 @@ window.removeTableFromTemplateBuilder = removeTableFromBuilder;
 window.clearBuilderTables = clearBuilderTables;
 window.setTableJoinSource = setTableJoinSource;
 window.setTemplateTableParent = setTableParent;
-window.setTemplateViewMode = setTemplateViewMode;
 window.toggleTableFilterBox = toggleTableFilterBox;
 window.setTableFilter = setTableFilter;
 window.clearTableFilter = clearTableFilter;

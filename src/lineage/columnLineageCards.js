@@ -75,6 +75,19 @@ export function buildCard(fullId, isCenter, uniqueId, highlightedCols, columnSou
     allCols.push(`<div class="cll-column cll-aggregate ${vClass}" style="${vDynamicPadding}${vOpacityStyle}" id="cll-col-${uniqueId}-${fullId}-star" data-col-key="${virtualColKey}" data-table-id="${fullId}" data-col-name="*">* (Aggregate)</div>`);
   }
 
+  // Предварительная индексация expression по имени колонки (O(C) вместо O(C²) на каждую карточку)
+  const exprByColLower = new Map();
+  if (info.column_lineage) {
+    Object.entries(info.column_lineage).forEach(([k, entry]) => {
+      if (entry && entry.expression) {
+        const lower = k.toLowerCase();
+        if (!exprByColLower.has(lower)) {
+          exprByColLower.set(lower, entry.expression);
+        }
+      }
+    });
+  }
+
   if (info.columns) {
     info.columns.forEach((col) => {
       const colKey = `${fullId}.${col.name.toLowerCase()}`;
@@ -99,14 +112,10 @@ export function buildCard(fullId, isCenter, uniqueId, highlightedCols, columnSou
       const customStyleAttr = dynamicPadding ? `style="${dynamicPadding}"` : "";
 
       // Достаем expression для tooltip
-      let expressionStr = "";
-      if (info.column_lineage) {
-        const entry = info.column_lineage[col.name] ||
-          Object.entries(info.column_lineage).find(([k]) => k.toLowerCase() === col.name.toLowerCase())?.[1];
-        if (entry && entry.expression) {
-          expressionStr = entry.expression;
-        }
-      }
+      const hasOwn = info.column_lineage && Object.prototype.hasOwnProperty.call(info.column_lineage, col.name);
+      const expressionStr = (hasOwn && info.column_lineage[col.name]?.expression) ||
+        exprByColLower.get(col.name.toLowerCase()) ||
+        "";
       const titleAttr = expressionStr
         ? `title="Expression: ${expressionStr.replace(/"/g, '&quot;')}"`
         : `title="${col.name}"`;

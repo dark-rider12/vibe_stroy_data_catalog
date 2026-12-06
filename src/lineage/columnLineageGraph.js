@@ -28,6 +28,78 @@ export function getSources(entry) {
 }
 
 /**
+ * Вычисляет направленные глубины от startId по заданному направлению ("upstream" или "downstream").
+ * Использует итеративный 3-цветный DFS для безопасного отсечения циклов (back-edges)
+ * и однократный топологический проход в обратном post-order за O(V + E).
+ *
+ * @param {string} startId
+ * @param {"upstream"|"downstream"} dir
+ * @param {number} step - -1 для upstream, +1 для downstream
+ * @param {Function} getTableInfo
+ * @returns {Map<string, number>}
+ */
+function computeDirectedDepths(startId, dir, step, getTableInfo) {
+  // color: 0 = не посещён, 1 = в текущем стеке (серый), 2 = завершён (чёрный)
+  const color = new Map();
+  const dagEdges = new Map();
+  const postOrder = [];
+
+  const getNeighbors = (id) => {
+    const info = getTableInfo(id);
+    const list = info && info.lineage && info.lineage[dir];
+    return Array.isArray(list) ? list : [];
+  };
+
+  color.set(startId, 1);
+  dagEdges.set(startId, []);
+  const stack = [{ id: startId, neighbors: getNeighbors(startId), idx: 0 }];
+
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1];
+    if (top.idx < top.neighbors.length) {
+      const nextId = top.neighbors[top.idx++];
+      if (!nextId || nextId === top.id) continue;
+      const c = color.get(nextId) || 0;
+      if (c === 1) {
+        // Back-edge (цикл между таблицами) — пропускаем, чтобы граф оставался DAG
+        continue;
+      }
+      dagEdges.get(top.id).push(nextId);
+      if (c === 0) {
+        color.set(nextId, 1);
+        dagEdges.set(nextId, []);
+        stack.push({ id: nextId, neighbors: getNeighbors(nextId), idx: 0 });
+      }
+    } else {
+      color.set(top.id, 2);
+      postOrder.push(top.id);
+      stack.pop();
+    }
+  }
+
+  // Обратный postOrder — топологический порядок DAG от startId
+  const depths = new Map();
+  depths.set(startId, 0);
+  for (let i = postOrder.length - 1; i >= 0; i--) {
+    const u = postOrder[i];
+    const d = depths.get(u);
+    if (d === undefined) continue;
+    const nextDepth = d + step;
+    const outs = dagEdges.get(u);
+    if (!outs) continue;
+    for (let j = 0; j < outs.length; j++) {
+      const v = outs[j];
+      const prev = depths.get(v);
+      if (prev === undefined || (step < 0 ? prev > nextDepth : prev < nextDepth)) {
+        depths.set(v, nextDepth);
+      }
+    }
+  }
+
+  return depths;
+}
+
+/**
  * Строит карту слоёв: tableId → depth (целое число).
  * Центральная таблица получает depth=0, upstream — отрицательные, downstream — положительные.
  *
@@ -39,39 +111,19 @@ export function buildLayersMap(centerTableId, getTableInfo) {
   const layersMap = new Map();
   layersMap.set(centerTableId, 0);
 
-  // Обход upstream (вверх по зависимостям)
-  let queue = [centerTableId];
-  while (queue.length > 0) {
-    const current = queue.shift();
-    const depth = layersMap.get(current);
-    const info = getTableInfo(current);
-    if (info && info.lineage && info.lineage.upstream) {
-      info.lineage.upstream.forEach((up) => {
-        const upDepth = depth - 1;
-        if (!layersMap.has(up) || layersMap.get(up) > upDepth) {
-          layersMap.set(up, upDepth);
-          queue.push(up);
-        }
-      });
+  const upDepths = computeDirectedDepths(centerTableId, "upstream", -1, getTableInfo);
+  upDepths.forEach((depth, id) => {
+    if (id !== centerTableId) {
+      layersMap.set(id, depth);
     }
-  }
+  });
 
-  // Обход downstream (вниз по зависимостям)
-  queue = [centerTableId];
-  while (queue.length > 0) {
-    const current = queue.shift();
-    const depth = layersMap.get(current);
-    const info = getTableInfo(current);
-    if (info && info.lineage && info.lineage.downstream) {
-      info.lineage.downstream.forEach((down) => {
-        const downDepth = depth + 1;
-        if (!layersMap.has(down) || layersMap.get(down) < downDepth) {
-          layersMap.set(down, downDepth);
-          queue.push(down);
-        }
-      });
+  const downDepths = computeDirectedDepths(centerTableId, "downstream", 1, getTableInfo);
+  downDepths.forEach((depth, id) => {
+    if (id !== centerTableId && (!layersMap.has(id) || layersMap.get(id) < depth)) {
+      layersMap.set(id, depth);
     }
-  }
+  });
 
   return layersMap;
 }
@@ -95,57 +147,88 @@ export function traceLineage(startTableId, startColName, displayedTables, getTab
   const highlightedCols = new Set();
   const highlightedLines = new Set();
 
-  const traceUpstream = (tableId, colName) => {
-    const tInfo = getTableInfo(tableId);
+  // Предварительная индексация column_lineage и обратного графа по displayedTables за один проход
+  const upstreamByTableCol = new Map();
+  const downstreamAdj = new Map();
+
+  displayedTables.forEach((tId) => {
+    const tInfo = getTableInfo(tId);
     if (!tInfo || !tInfo.column_lineage) return;
 
-    // Case-insensitive поиск записи колонки
-    const entry =
-      tInfo.column_lineage[colName] ||
-      Object.entries(tInfo.column_lineage).find(
-        ([k]) => k.toLowerCase() === colName.toLowerCase(),
-      )?.[1];
+    const colMap = new Map();
+    upstreamByTableCol.set(tId, colMap);
 
-    getSources(entry).forEach((src) => {
-      const srcTableId = src.source_table;
-      const srcColName = src.source_column.toLowerCase();
+    Object.entries(tInfo.column_lineage).forEach(([targetCol, entry]) => {
+      const targetColLower = targetCol.toLowerCase();
+      const sources = getSources(entry);
+      const existing = colMap.get(targetColLower);
+      colMap.set(targetColLower, existing ? existing.concat(sources) : sources);
 
-      if (displayedTables.has(srcTableId)) {
-        const srcColKey = `${srcTableId}.${srcColName}`;
-        const lineKey = `${srcTableId}.${srcColName}->${tableId}.${colName.toLowerCase()}`;
+      for (let i = 0; i < sources.length; i++) {
+        const src = sources[i];
+        if (!src || !src.source_table || src.source_column == null) continue;
+        const srcTableId = src.source_table;
+        if (!displayedTables.has(srcTableId)) continue;
+        const srcColLower = String(src.source_column).toLowerCase();
+        const adjKey = `${srcTableId}.${srcColLower}`;
+        let list = downstreamAdj.get(adjKey);
+        if (!list) {
+          list = [];
+          downstreamAdj.set(adjKey, list);
+        }
+        list.push({ targetTableId: tId, targetColLower });
+      }
+    });
+  });
+
+  const traceUpstream = (startTId, startCName) => {
+    const queue = [{ tableId: startTId, colLower: startCName.toLowerCase() }];
+    let qIdx = 0;
+    while (qIdx < queue.length) {
+      const { tableId, colLower } = queue[qIdx++];
+      const colMap = upstreamByTableCol.get(tableId);
+      if (!colMap) continue;
+      const sources = colMap.get(colLower);
+      if (!sources) continue;
+
+      for (let i = 0; i < sources.length; i++) {
+        const src = sources[i];
+        if (!src || !src.source_table || src.source_column == null) continue;
+        const srcTableId = src.source_table;
+        if (!displayedTables.has(srcTableId)) continue;
+        const srcColLower = String(src.source_column).toLowerCase();
+        const srcColKey = `${srcTableId}.${srcColLower}`;
+        const lineKey = `${srcColKey}->${tableId}.${colLower}`;
         highlightedLines.add(lineKey);
 
         if (!highlightedCols.has(srcColKey)) {
           highlightedCols.add(srcColKey);
-          traceUpstream(srcTableId, srcColName);
+          queue.push({ tableId: srcTableId, colLower: srcColLower });
         }
       }
-    });
+    }
   };
 
-  const traceDownstream = (tableId, colName) => {
-    displayedTables.forEach((targetTableId) => {
-      const tInfo = getTableInfo(targetTableId);
-      if (!tInfo || !tInfo.column_lineage) return;
+  const traceDownstream = (startTId, startCName) => {
+    const queue = [{ tableId: startTId, colLower: startCName.toLowerCase() }];
+    let qIdx = 0;
+    while (qIdx < queue.length) {
+      const { tableId, colLower } = queue[qIdx++];
+      const targets = downstreamAdj.get(`${tableId}.${colLower}`);
+      if (!targets) continue;
 
-      Object.entries(tInfo.column_lineage).forEach(([targetCol, entry]) => {
-        getSources(entry).forEach((src) => {
-          if (
-            src.source_table === tableId &&
-            src.source_column.toLowerCase() === colName.toLowerCase()
-          ) {
-            const targetColKey = `${targetTableId}.${targetCol.toLowerCase()}`;
-            const lineKey = `${tableId}.${colName.toLowerCase()}->${targetTableId}.${targetCol.toLowerCase()}`;
-            highlightedLines.add(lineKey);
+      for (let i = 0; i < targets.length; i++) {
+        const { targetTableId, targetColLower } = targets[i];
+        const targetColKey = `${targetTableId}.${targetColLower}`;
+        const lineKey = `${tableId}.${colLower}->${targetColKey}`;
+        highlightedLines.add(lineKey);
 
-            if (!highlightedCols.has(targetColKey)) {
-              highlightedCols.add(targetColKey);
-              traceDownstream(targetTableId, targetCol.toLowerCase());
-            }
-          }
-        });
-      });
-    });
+        if (!highlightedCols.has(targetColKey)) {
+          highlightedCols.add(targetColKey);
+          queue.push({ tableId: targetTableId, colLower: targetColLower });
+        }
+      }
+    }
   };
 
   const centerColKey = `${startTableId}.${startColName.toLowerCase()}`;

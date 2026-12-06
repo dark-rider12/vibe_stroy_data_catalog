@@ -248,36 +248,18 @@ export function selectAllEligibleDescendants(uniqueId) {
 }
 
 /**
- * Находит и возвращает родителей из предшествующего слоя для заданных узлов
+ * Находит и возвращает всех непосредственных родителей для заданных узлов на графе
+ * (включая родителей, соединённых через транзитные слои)
  */
 export function getPreviousLayerParentsForNodes(canvas, nodeIds) {
   const { parentsMap } = getGraphAdjacency(canvas);
   const resultParentsBySource = new Map();
 
   nodeIds.forEach((nodeId) => {
-    const nodeEl = canvas.querySelector(`.ln-node[data-node-id="${nodeId}"]`);
-    if (!nodeEl) return;
-    const currentLayer = nodeEl.closest(".lineage-layer");
-    if (!currentLayer) return;
-
-    const prevLayer = currentLayer.previousElementSibling;
     const allDirectParents = parentsMap.get(nodeId) || [];
-    if (allDirectParents.length === 0) return;
-
-    if (prevLayer) {
-      const prevLayerNodes = new Set();
-      prevLayer.querySelectorAll(".ln-node:not(.ln-virtual)").forEach((el) => {
-        if (el.dataset.nodeId) prevLayerNodes.add(el.dataset.nodeId);
-      });
-
-      const directInPrevLayer = allDirectParents.filter((p) => prevLayerNodes.has(p));
-      if (directInPrevLayer.length > 0) {
-        resultParentsBySource.set(nodeId, directInPrevLayer);
-        return;
-      }
+    if (allDirectParents.length > 0) {
+      resultParentsBySource.set(nodeId, allDirectParents);
     }
-
-    resultParentsBySource.set(nodeId, allDirectParents);
   });
 
   return resultParentsBySource;
@@ -296,7 +278,7 @@ export function canStepBackSources(canvas, state) {
 }
 
 /**
- * Выделяет всех родителей текущих активных источников из предшествующего слоя
+ * Выделяет всех непосредственных родителей текущих активных источников (включая транзитные связи)
  */
 export function selectPreviousLayerParents(uniqueId) {
   const canvas = document.getElementById(`canvas-${uniqueId}`);
@@ -308,27 +290,33 @@ export function selectPreviousLayerParents(uniqueId) {
   const parentsBySource = getPreviousLayerParentsForNodes(canvas, Array.from(state.activeSources));
   if (parentsBySource.size === 0) return;
 
-  let addedAny = false;
+  const replacedSources = new Set();
+  const parentsToActivate = new Set();
 
   parentsBySource.forEach((parents, sourceId) => {
     if (!parents || parents.length === 0) return;
+    replacedSources.add(sourceId);
+    parents.forEach((p) => parentsToActivate.add(p));
+  });
 
-    parents.forEach((p) => {
-      const isOds = p.toLowerCase().startsWith("ods.");
-      state.activeSources.add(p);
-      if (!isOds && hasSqlScript(p)) {
-        state.checkedNodes.add(p);
-      }
-      addedAny = true;
-    });
+  if (replacedSources.size === 0) return;
 
+  replacedSources.forEach((sourceId) => {
     state.activeSources.delete(sourceId);
     if (hasSqlScript(sourceId)) {
       state.checkedNodes.add(sourceId);
     }
   });
 
-  if (!addedAny) return;
+  parentsToActivate.forEach((p) => {
+    const isOds = p.toLowerCase().startsWith("ods.");
+    if (!replacedSources.has(p)) {
+      state.activeSources.add(p);
+    }
+    if (!isOds && hasSqlScript(p)) {
+      state.checkedNodes.add(p);
+    }
+  });
 
   // Валидируем выбранные узлы после расширения источников
   const impactedData = computeImpactedSubgraph(canvas, state.activeSources);
@@ -679,6 +667,96 @@ export function updateRebuildDOM(canvas, uniqueId) {
 }
 
 /**
+ * Преобразует имя таблицы сырого слоя (ods) с префиксом cft_z_ в формат "Z#...".
+ * Пример: "ods.core.cft_z_account" -> "Z#ACCOUNT".
+ */
+export function transformOdsCftTableName(tableId) {
+  if (!tableId || typeof tableId !== "string") return null;
+  const parts = tableId.split(".");
+  if (parts.length < 3) return null;
+  const db = parts[0].toLowerCase();
+  const schema = parts[1].toLowerCase();
+  const tableName = parts.slice(2).join(".");
+  const isOds = db === "ods" || schema === "ods";
+  if (!isOds) return null;
+  if (!tableName.toLowerCase().startsWith("cft_z_")) return null;
+  const suffix = tableName.slice("cft_z_".length).trim();
+  if (!suffix) return null;
+  return `Z#${suffix.toUpperCase()}`;
+}
+
+/**
+ * Собирает все родительские (upstream) таблицы сырого слоя с префиксом cft_z_*
+ * для заданного набора выбранных таблиц (с обходом транзитивных связей вверх до ODS).
+ */
+export function collectExtractOdsTables(seedNodeIds, canvas = null) {
+  const queue = Array.from(seedNodeIds || []);
+  if (queue.length === 0) return [];
+
+  const parentsMap = canvas ? getGraphAdjacency(canvas).parentsMap : null;
+  const visited = new Set();
+  const extractedByZName = new Map();
+  let qIdx = 0;
+
+  while (qIdx < queue.length) {
+    const cur = queue[qIdx++];
+    if (!cur || visited.has(cur)) continue;
+    visited.add(cur);
+
+    const zName = transformOdsCftTableName(cur);
+    if (zName && !extractedByZName.has(zName)) {
+      extractedByZName.set(zName, cur);
+    }
+
+    const info = getTableInfoStr(cur);
+    const metaParents = info?.lineage?.upstream || [];
+    const canvasParents = parentsMap?.get(cur) || [];
+    const allParents = canvasParents.length > 0 ? [...metaParents, ...canvasParents] : metaParents;
+
+    for (let i = 0; i < allParents.length; i++) {
+      const p = allParents[i];
+      if (p && !visited.has(p)) {
+        queue.push(p);
+      }
+    }
+  }
+
+  return Array.from(extractedByZName.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([zName, tableId]) => ({ zName, tableId }));
+}
+
+/**
+ * Форматирует список имён в строку вида ["Z#ACCOUNT", "Z#PRODUCT"].
+ */
+export function formatExtractListString(zNames) {
+  if (!Array.isArray(zNames) || zNames.length === 0) return "[]";
+  return `[${zNames.map((name) => JSON.stringify(name)).join(", ")}]`;
+}
+
+/**
+ * Копирует текст в буфер обмена с визуальным подтверждением на кнопке.
+ */
+async function copyTextWithFeedback(text, btn, feedbackText = "✓ Скопировано!") {
+  if (!btn) return;
+  const originalText = btn.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (_) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+  }
+  btn.textContent = feedbackText;
+  setTimeout(() => {
+    btn.textContent = originalText;
+  }, 2000);
+}
+
+/**
  * Создаёт или обновляет плавающий нижний док (Floating Rebuild Dock)
  */
 function renderRebuildDock(pane, uniqueId, sourcesCount, checkedCount, blockedCount) {
@@ -696,8 +774,13 @@ function renderRebuildDock(pane, uniqueId, sourcesCount, checkedCount, blockedCo
   const canvas = pane.querySelector(".lineage-canvas") || document.getElementById(`canvas-${uniqueId}`);
   const state = getState(uniqueId);
   const canStepBack = canStepBackSources(canvas, state);
+  const extractSeedIds = new Set([...state.activeSources, ...state.checkedNodes]);
+  const extractCount = collectExtractOdsTables(extractSeedIds, canvas).length;
+  const extractBtnText = extractCount > 0 ? `Extract (${extractCount})` : "Extract";
 
   dock.innerHTML = `
+    <button class="ln-dock-btn ln-dock-btn--extract" id="btn-extract-${uniqueId}" title="Получить список родительских таблиц сырого слоя (cft_z_*) для Extract">${extractBtnText}</button>
+    <div class="ln-dock-divider"></div>
     <div class="ln-dock-stats">
       <div class="ln-dock-stat ln-dock-stat--sources">Источников: <b>${sourcesCount}</b></div>
       <div class="ln-dock-divider"></div>
@@ -705,14 +788,22 @@ function renderRebuildDock(pane, uniqueId, sourcesCount, checkedCount, blockedCo
       ${blockedHtml}
     </div>
     <div class="ln-dock-actions">
+      <button class="ln-dock-btn ln-dock-btn--select-parents" id="btn-select-parents-${uniqueId}" title="Выбрать всех непосредственных родителей (включая связи через транзитные слои) для текущих таблиц пересборки" ${canStepBack ? "" : "disabled"}>Выбрать родителей</button>
       <button class="ln-dock-btn ln-dock-btn--select-all" id="btn-select-all-${uniqueId}" title="Последовательно выбрать все доступные валидные таблицы по цепочке">Выбрать всех потомков</button>
-      <button class="ln-dock-btn ln-dock-btn--select-parents" id="btn-select-parents-${uniqueId}" title="Выбрать родителей из предыдущего слоя для текущих таблиц пересборки" ${canStepBack ? "" : "disabled"}>Выбрать родителей</button>
       <button class="ln-dock-btn ln-dock-btn--reset" id="btn-reset-${uniqueId}" title="Сбросить выбор пересборки">Сбросить</button>
       <button class="ln-dock-btn ln-dock-btn--primary" id="btn-export-sql-${uniqueId}" ${checkedCount === 0 ? "disabled" : ""}>
         Сформировать SQL пересчёта (${checkedCount})
       </button>
     </div>
   `;
+
+  const extractBtn = dock.querySelector(`#btn-extract-${uniqueId}`);
+  if (extractBtn) {
+    extractBtn.onclick = (e) => {
+      e.stopPropagation();
+      openExtractModal(uniqueId);
+    };
+  }
 
   dock.querySelector(`#btn-select-all-${uniqueId}`).onclick = (e) => {
     e.stopPropagation();
@@ -1038,26 +1129,96 @@ export function openRebuildSqlModal(uniqueId) {
   updateActiveTab(currentTabKey);
 
   // Копирование
-  copyBtn.onclick = async () => {
+  copyBtn.onclick = () => {
     const item = scriptsMap.get(currentTabKey) || scriptsMap.get(Array.from(scriptsMap.keys())[0]);
     if (!item) return;
-    const currentSql = item.sql;
-    const originalText = copyBtn.textContent;
-    try {
-      await navigator.clipboard.writeText(currentSql);
-      copyBtn.textContent = "✓ Скопировано!";
-      setTimeout(() => (copyBtn.textContent = originalText), 2000);
-    } catch (_) {
-      const ta = document.createElement("textarea");
-      ta.value = currentSql;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
-      copyBtn.textContent = "✓ Скопировано!";
-      setTimeout(() => (copyBtn.textContent = originalText), 2000);
-    }
+    copyTextWithFeedback(item.sql, copyBtn);
   };
+}
+
+/**
+ * Открывает окно со списком родительских таблиц сырого слоя (cft_z_*) в формате ["Z#..."]
+ * и кнопкой копирования для автоматизации Extract.
+ */
+export function openExtractModal(uniqueId) {
+  const canvas = document.getElementById(`canvas-${uniqueId}`);
+  const state = getState(uniqueId);
+  const seedIds = new Set([...state.activeSources, ...state.checkedNodes]);
+  const extractItems = collectExtractOdsTables(seedIds, canvas);
+  const hasItems = extractItems.length > 0;
+  const extractText = formatExtractListString(extractItems.map((item) => item.zName));
+
+  const modalOverlay = document.createElement("div");
+  modalOverlay.className = "rebuild-modal-overlay";
+
+  const mappingHtml = hasItems
+    ? `
+      <div class="rebuild-extract-mapping">
+        <div class="rebuild-extract-mapping-title">Найденные таблицы сырого слоя (${extractItems.length}):</div>
+        <div class="rebuild-extract-mapping-list">
+          ${extractItems
+            .map(
+              (item) => `
+              <div class="rebuild-extract-mapping-item">
+                <code>${escapeHtml(item.tableId)}</code>
+                <span>→</span>
+                <code>${escapeHtml(item.zName)}</code>
+              </div>`
+            )
+            .join("")}
+        </div>
+      </div>
+    `
+    : `<div class="rebuild-extract-empty">Не найдено родительских таблиц сырого слоя (<code>ods</code>), начинающихся с <code>cft_z_</code>.</div>`;
+
+  modalOverlay.innerHTML = `
+    <div class="rebuild-modal-card rebuild-extract-card">
+      <div class="rebuild-modal-header">
+        <div class="rebuild-modal-title-group">
+          <h3 class="rebuild-modal-title"><span class="rebuild-modal-brand rebuild-extract-brand">GravityFlow · Extract</span></h3>
+          <p class="rebuild-modal-subtitle">Таблицы сырого слоя (<code>cft_z_*</code>) для запуска экстракта</p>
+        </div>
+        <button class="rebuild-modal-close-btn" title="Закрыть">✕</button>
+      </div>
+
+      <div class="rebuild-modal-body rebuild-extract-body">
+        ${
+          hasItems
+            ? `
+          <div class="rebuild-code-container rebuild-extract-code-box">
+            <div class="rebuild-code-header">
+              <span>Список для Extract</span>
+              <button class="rebuild-btn rebuild-btn--primary rebuild-extract-copy-btn" id="btn-extract-copy-${uniqueId}">Копировать</button>
+            </div>
+            <pre class="rebuild-code-pre rebuild-extract-pre"><code id="rebuild-extract-text-${uniqueId}">${escapeHtml(extractText)}</code></pre>
+          </div>`
+            : ""
+        }
+        ${mappingHtml}
+      </div>
+    </div>
+  `;
+
+  document.body.appendChild(modalOverlay);
+
+  const onKeyDown = (e) => {
+    if (e.key === "Escape") closeModal();
+  };
+  const closeModal = () => {
+    window.removeEventListener("keydown", onKeyDown);
+    modalOverlay.remove();
+  };
+
+  window.addEventListener("keydown", onKeyDown);
+  modalOverlay.querySelector(".rebuild-modal-close-btn").onclick = closeModal;
+  modalOverlay.addEventListener("click", (e) => {
+    if (e.target === modalOverlay) closeModal();
+  });
+
+  const copyBtn = modalOverlay.querySelector(`#btn-extract-copy-${uniqueId}`);
+  if (copyBtn) {
+    copyBtn.onclick = () => copyTextWithFeedback(extractText, copyBtn);
+  }
 }
 
 function escapeHtml(text) {

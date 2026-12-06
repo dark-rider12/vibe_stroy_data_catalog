@@ -1,12 +1,11 @@
 /* 
 MODULE: src/ui/templateBuilderGraphView.js
-ROLE: Вариант 2 (Variant 2) — Интерактивный граф соединений (Graph View) по эскизу пользователя.
+ROLE: Интерактивный граф соединений (Graph View) для Генератора шаблонов.
       Отображает корневую таблицу (FROM) сверху и ветвящиеся дочерние таблицы с соединительными SVG-линиями,
       портами связей и возможностью быстрого переключения родительской таблицы в узле.
-DESIGN: Полностью изолированный модуль. Может быть удалён в 1 шаг без влияния на остальной код.
 */
 
-import { getTableKey } from "../utils/sqlJoinInference.js";
+import { getTableKey, getJoinStatus } from "../utils/sqlJoinInference.js";
 import { renderTableFilterRow, attachTableFilterEvents } from "./tableFilterControl.js";
 
 const GRAPH_TOOL_ICONS = {
@@ -107,16 +106,35 @@ function renderGraphNodeBranch(node, context) {
   const rawJoinType = (planItem?.joinType || "LEFT JOIN").toUpperCase();
   const joinTypeLabel = rawJoinType === "INNER JOIN" ? "JOIN" : rawJoinType;
   const activeCondition = (planItem?.condition || "").trim();
+  const joinStatus = getJoinStatus(planItem, isBase);
+  const cardStatusClass = joinStatus === "unresolved"
+    ? "tb-graph-card--unresolved"
+    : (joinStatus === "warning" ? "tb-graph-card--warning" : "");
+  const portStatusClass = joinStatus === "unresolved"
+    ? "tb-graph-port--error"
+    : (joinStatus === "warning" ? "tb-graph-port--warning" : "");
+  const portTitle = joinStatus === "unresolved"
+    ? "Связь не найдена (TODO) — запрос не запустится без условия ON"
+    : (joinStatus === "warning"
+      ? "Требуется промежуточная таблица для корректного JOIN"
+      : "Входное соединение (от родителя)");
+  const condHasTodo = activeCondition.includes("/* TODO");
+  const condPillClass = joinStatus === "unresolved"
+    ? "tb-graph-condition-pill--error"
+    : (joinStatus === "warning" && condHasTodo ? "tb-graph-condition-pill--warning" : "");
+  const condBadgeLabel = joinStatus === "unresolved"
+    ? `${joinTypeLabel} · НЕТ ON`
+    : (joinStatus === "warning" && condHasTodo ? `${joinTypeLabel} · МОСТ` : joinTypeLabel);
 
   let html = `
     <div class="tb-graph-branch ${isBase ? 'tb-graph-branch--root' : ''}" data-branch-key="${escapeHtml(key)}">
       <div class="tb-graph-node-wrapper">
-        <div class="tb-graph-card ${isBase ? 'tb-graph-card--base' : ''}" 
+        <div class="tb-graph-card ${isBase ? 'tb-graph-card--base' : ''} ${cardStatusClass}" 
              id="tb-gnode-${escapeHtml(key.replace(/[^a-zA-Z0-9_]/g, '_'))}"
              data-key="${escapeHtml(key)}"
              data-table-name="${escapeHtml(t.table)}">
           
-          ${!isBase ? `<div class="tb-graph-port tb-graph-port--top" title="Входное соединение (от родителя)"></div>` : ''}
+          ${!isBase ? `<div class="tb-graph-port tb-graph-port--top ${portStatusClass}" title="${escapeHtml(portTitle)}"></div>` : ''}
 
           <div class="tb-graph-card-header" ${!isBase ? `draggable="true" data-drag-node-key="${escapeHtml(key)}" title="Потяните за шапку на другую карточку, чтобы перепривязать связь"` : ''}>
             <div class="tb-graph-card-meta">
@@ -140,6 +158,7 @@ function renderGraphNodeBranch(node, context) {
             </div>
             <div class="tb-graph-card-title-row">
               <strong class="tb-graph-table" title="${escapeHtml(t.db)}.${escapeHtml(t.schema)}.${escapeHtml(t.table)}">${escapeHtml(t.table)}</strong>
+              ${joinStatus === "unresolved" ? `<span class="tb-join-status-badge tb-join-status-badge--error" title="Условие ON не найдено — скрипт без правки не запустится">Нет связи</span>` : (joinStatus === "warning" ? `<span class="tb-join-status-badge tb-join-status-badge--warning" title="Для запуска требуется промежуточная таблица">Нужен мост</span>` : '')}
             </div>
           </div>
   `;
@@ -148,8 +167,8 @@ function renderGraphNodeBranch(node, context) {
     html += `
       <div class="tb-graph-card-body">
         ${activeCondition ? `
-          <div class="tb-graph-condition-pill" title="${escapeHtml(joinTypeLabel)} ON ${escapeHtml(activeCondition)}">
-            <span class="tb-graph-join-type">${escapeHtml(joinTypeLabel)}</span>
+          <div class="tb-graph-condition-pill ${condPillClass}" title="${escapeHtml(joinTypeLabel)} ON ${escapeHtml(activeCondition)}">
+            <span class="tb-graph-join-type">${escapeHtml(condBadgeLabel)}</span>
             <code class="tb-graph-condition-code">${escapeHtml(activeCondition)}</code>
           </div>
         ` : ''}
@@ -180,8 +199,13 @@ function renderGraphNodeBranch(node, context) {
             </select>
           </div>
         ` : (bridgeSuggestions.length === 0 ? `
-          <div class="tb-graph-fallback-hint">
-            <span>Прямая связь не найдена (TODO)</span>
+          <div class="tb-graph-fallback-hint tb-graph-fallback-hint--error" role="alert">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2">
+              <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+              <line x1="12" y1="9" x2="12" y2="13"></line>
+              <line x1="12" y1="17" x2="12.01" y2="17"></line>
+            </svg>
+            <span><strong>Связь не найдена</strong> — без условия <code>ON</code> скрипт в таком виде не запустится</span>
           </div>
   ` : '')}
 
@@ -334,6 +358,12 @@ export function renderGraphView(container, params) {
                 <defs>
                   <marker id="tb-graph-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                     <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#1a73e8"></path>
+                  </marker>
+                  <marker id="tb-graph-arrow-error" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#ef4444"></path>
+                  </marker>
+                  <marker id="tb-graph-arrow-warning" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#f59e0b"></path>
                   </marker>
                 </defs>
                 <g id="tb-graph-svg-edges"></g>
@@ -599,14 +629,26 @@ export function drawGraphEdges(container, tree) {
     const cp2Y = y2 - deltaY;
 
     const d = `M ${x1} ${y1} C ${x1} ${cp1Y}, ${x2} ${cp2Y}, ${x2} ${y2}`;
+    const joinStatus = getJoinStatus(node.joinInfo, node.isBase);
+    const edgeClass = joinStatus === "unresolved"
+      ? "tb-graph-edge-path tb-graph-edge-path--unresolved"
+      : (joinStatus === "warning" ? "tb-graph-edge-path tb-graph-edge-path--warning" : "tb-graph-edge-path");
+    const strokeColor = joinStatus === "unresolved"
+      ? "#ef4444"
+      : (joinStatus === "warning" ? "#f59e0b" : "#1a73e8");
+    const markerId = joinStatus === "unresolved"
+      ? "tb-graph-arrow-error"
+      : (joinStatus === "warning" ? "tb-graph-arrow-warning" : "tb-graph-arrow");
+    const dashAttr = joinStatus !== "ok" ? `stroke-dasharray="6 4"` : "";
 
     edgesHtml += `
-      <path class="tb-graph-edge-path"
+      <path class="${edgeClass}"
             d="${d}"
             fill="none"
-            stroke="#1a73e8"
+            stroke="${strokeColor}"
             stroke-width="2.5"
-            marker-end="url(#tb-graph-arrow)" />
+            ${dashAttr}
+            marker-end="url(#${markerId})" />
     `;
   }
 

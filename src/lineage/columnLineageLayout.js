@@ -86,32 +86,38 @@ export function optimizeCardPositions(ctx) {
     parentByChildColGlobal.set(childCol, parentCol);
   });
 
-  // Считаем длину цепочки вниз от каждой колонки
+  // Считаем длину цепочки вниз от каждой колонки (с защитой от циклов в column_lineage)
+  const visitingDown = new Set();
   const chainLengthDown = new Map();
   const calcChainLengthDown = (colKey) => {
     if (chainLengthDown.has(colKey)) return chainLengthDown.get(colKey);
+    if (visitingDown.has(colKey)) return 0;
+    visitingDown.add(colKey);
     const children = childrenByParentColGlobal.get(colKey) || [];
-    if (children.length === 0) {
-      chainLengthDown.set(colKey, 1);
-      return 1;
+    let maxChildLength = 0;
+    for (let i = 0; i < children.length; i++) {
+      const len = calcChainLengthDown(children[i]);
+      if (len > maxChildLength) maxChildLength = len;
     }
-    const maxChildLength = Math.max(...children.map(c => calcChainLengthDown(c)));
-    chainLengthDown.set(colKey, 1 + maxChildLength);
-    return 1 + maxChildLength;
+    visitingDown.delete(colKey);
+    const res = 1 + maxChildLength;
+    chainLengthDown.set(colKey, res);
+    return res;
   };
 
-  // Считаем длину цепочки вверх от каждой колонки
+  // Считаем длину цепочки вверх от каждой колонки (с защитой от циклов)
+  const visitingUp = new Set();
   const chainLengthUp = new Map();
   const calcChainLengthUp = (colKey) => {
     if (chainLengthUp.has(colKey)) return chainLengthUp.get(colKey);
+    if (visitingUp.has(colKey)) return 0;
+    visitingUp.add(colKey);
     const parent = parentByChildColGlobal.get(colKey);
-    if (!parent) {
-      chainLengthUp.set(colKey, 1);
-      return 1;
-    }
-    const parentLength = calcChainLengthUp(parent);
-    chainLengthUp.set(colKey, 1 + parentLength);
-    return 1 + parentLength;
+    const parentLength = parent ? calcChainLengthUp(parent) : 0;
+    visitingUp.delete(colKey);
+    const res = 1 + parentLength;
+    chainLengthUp.set(colKey, res);
+    return res;
   };
 
   // Считаем длины для всех колонок в highlightedCols
@@ -124,26 +130,34 @@ export function optimizeCardPositions(ctx) {
   const centerColKey = `${centerTableId}.${columnName.toLowerCase()}`;
   const mainChainCols = new Set();
 
-  // Строим цепочку вверх от центральной колонки
+  // Строим цепочку вверх от центральной колонки (с защитой от цикла)
   let current = centerColKey.toLowerCase();
-  while (current) {
+  while (current && !mainChainCols.has(current)) {
     mainChainCols.add(current);
     const parent = parentByChildColGlobal.get(current);
     current = parent || null;
   }
 
-  // Строим цепочку вниз от центральной колонки (самый длинный путь)
+  // Строим цепочку вниз от центральной колонки (самый длинный путь, с защитой от цикла)
+  const visitedDown = new Set();
   current = centerColKey.toLowerCase();
-  while (current) {
+  while (current && !visitedDown.has(current)) {
+    visitedDown.add(current);
     mainChainCols.add(current);
     const children = childrenByParentColGlobal.get(current) || [];
     if (children.length > 0) {
-      const childrenWithLength = children.map(child => ({
-        child,
-        length: chainLengthDown.get(child) || 1,
-      }));
-      childrenWithLength.sort((a, b) => b.length - a.length);
-      current = childrenWithLength[0].child;
+      let bestChild = null;
+      let bestLength = -1;
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        if (visitedDown.has(child) || mainChainCols.has(child)) continue;
+        const len = chainLengthDown.get(child) || 1;
+        if (len > bestLength) {
+          bestLength = len;
+          bestChild = child;
+        }
+      }
+      current = bestChild;
     } else {
       current = null;
     }
@@ -197,6 +211,13 @@ export function optimizeCardPositions(ctx) {
       globallyStackedCards.add(card);
     });
 
+    const tablesAtSourceDepth = new Set();
+    displayedTables.forEach((otherTableId) => {
+      if (layersMap.get(otherTableId) === sourceDepth) {
+        tablesAtSourceDepth.add(otherTableId);
+      }
+    });
+
     const layerCards = [];
     tableIds.forEach((tableId) => {
       const card = document.getElementById(`cll-card-${uniqueId}-${tableId}`);
@@ -219,20 +240,18 @@ export function optimizeCardPositions(ctx) {
       // ПРАВИЛО ЕДИНСТВЕННОГО РОДИТЕЛЯ (позиционирование):
       // Определяем, сколько уникальных source-таблиц на sourceDepth связаны с этой карточкой.
       const parentTablesAtSourceDepth = new Set();
-      displayedTables.forEach((otherTableId) => {
-        if (layersMap.get(otherTableId) === sourceDepth) {
-          const tInfo = getTableInfo(tableId);
-          if (tInfo && tInfo.column_lineage) {
-            Object.values(tInfo.column_lineage).forEach(entry => {
-              getSources(entry).forEach(src => {
-                if (src.source_table === otherTableId) {
-                  parentTablesAtSourceDepth.add(otherTableId);
-                }
-              });
+      if (tablesAtSourceDepth.size > 0) {
+        const tInfo = getTableInfo(tableId);
+        if (tInfo && tInfo.column_lineage) {
+          Object.values(tInfo.column_lineage).forEach(entry => {
+            getSources(entry).forEach(src => {
+              if (tablesAtSourceDepth.has(src.source_table)) {
+                parentTablesAtSourceDepth.add(src.source_table);
+              }
             });
-          }
+          });
         }
-      });
+      }
 
       const isSingleParentAtLayer = parentTablesAtSourceDepth.size === 1;
 
@@ -385,27 +404,16 @@ export function optimizeCardPositions(ctx) {
     const firstCards = mainChainCardsByDepth.get(firstDepth);
 
     // Находим все колонки mainChain в первом слое и вычисляем их средний центр
-    const firstDepthMainChainColKeys = new Set();
-    firstCards?.forEach(card => {
-      const tableId = card.querySelector('.cll-column[data-table-id]')?.getAttribute('data-table-id');
-      if (tableId) {
-        Array.from(card.querySelectorAll('.cll-column')).forEach(col => {
-          const colKey = col.getAttribute('data-col-key');
-          if (colKey && mainChainCols.has(colKey)) {
-            firstDepthMainChainColKeys.add(colKey);
-          }
-        });
-      }
-    });
-
     let firstCenterY = 0;
     let firstCount = 0;
-    firstDepthMainChainColKeys.forEach(colKey => {
-      // Более надёжный способ найти элемент колонки по colKey
-      document.querySelectorAll(`[data-col-key="${colKey}"]`).forEach(col => {
-        const rect = col.getBoundingClientRect();
-        firstCenterY += (rect.top + rect.height / 2) / scale;
-        firstCount++;
+    firstCards?.forEach(card => {
+      card.querySelectorAll('.cll-column').forEach(col => {
+        const colKey = col.getAttribute('data-col-key');
+        if (colKey && mainChainCols.has(colKey)) {
+          const rect = col.getBoundingClientRect();
+          firstCenterY += (rect.top + rect.height / 2) / scale;
+          firstCount++;
+        }
       });
     });
     firstCenterY = firstCount > 0 ? firstCenterY / firstCount : 0;
@@ -421,22 +429,15 @@ export function optimizeCardPositions(ctx) {
       const cardsAtDepth = mainChainCardsByDepth.get(depth);
       if (cardsAtDepth) {
         cardsAtDepth.forEach(card => {
-          const cardColKeys = [];
-          Array.from(card.querySelectorAll('.cll-column')).forEach(col => {
-            const colKey = col.getAttribute('data-col-key');
-            if (colKey && mainChainCols.has(colKey)) {
-              cardColKeys.push(colKey);
-            }
-          });
-
           let cardCenterY = 0;
           let cardCount = 0;
-          cardColKeys.forEach(colKey => {
-            document.querySelectorAll(`[data-col-key="${colKey}"]`).forEach(col => {
+          card.querySelectorAll('.cll-column').forEach(col => {
+            const colKey = col.getAttribute('data-col-key');
+            if (colKey && mainChainCols.has(colKey)) {
               const rect = col.getBoundingClientRect();
               cardCenterY += (rect.top + rect.height / 2) / scale;
               cardCount++;
-            });
+            }
           });
           cardCenterY = cardCount > 0 ? cardCenterY / cardCount : 0;
 

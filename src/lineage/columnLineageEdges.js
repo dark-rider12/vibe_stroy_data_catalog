@@ -130,21 +130,32 @@ export function drawOrthogonalLine(
   transitTrackIdx = 0,
   transitTrackTotal = 0,
   isPropagation = false,
+  renderCtx = null,
 ) {
-  const svg = document.getElementById(`cll-svg-${uniqueId}`);
-  const canvas = document.getElementById(`cll-canvas-${uniqueId}`);
-  const sourceEl = document.getElementById(sourceId);
-  const targetEl = document.getElementById(targetId);
+  const svgTarget = renderCtx ? renderCtx.svgTarget : document.getElementById(`cll-svg-${uniqueId}`);
+  const sourceEl = renderCtx?.elById?.get(sourceId) || document.getElementById(sourceId);
+  const targetEl = renderCtx?.elById?.get(targetId) || document.getElementById(targetId);
 
-  if (!svg || !canvas || !sourceEl || !targetEl) return;
+  if (!svgTarget || !sourceEl || !targetEl) return;
 
-  const canvasRect = canvas.getBoundingClientRect();
-  const sourceRect = sourceEl.getBoundingClientRect();
-  const targetRect = targetEl.getBoundingClientRect();
-
+  let canvasRect;
   let scale = 1;
-  if (canvas.offsetWidth > 0)
-    scale = canvasRect.width / canvas.offsetWidth;
+  let sourceRect;
+  let targetRect;
+  if (renderCtx) {
+    canvasRect = renderCtx.canvasRect;
+    scale = renderCtx.scale;
+    sourceRect = renderCtx.getRect(sourceEl);
+    targetRect = renderCtx.getRect(targetEl);
+  } else {
+    const canvas = document.getElementById(`cll-canvas-${uniqueId}`);
+    if (!canvas) return;
+    canvasRect = canvas.getBoundingClientRect();
+    sourceRect = sourceEl.getBoundingClientRect();
+    targetRect = targetEl.getBoundingClientRect();
+    if (canvas.offsetWidth > 0)
+      scale = canvasRect.width / canvas.offsetWidth;
+  }
 
   const startX = (sourceRect.right - canvasRect.left) / scale;
   const endX = (targetRect.left - canvasRect.left) / scale;
@@ -192,11 +203,17 @@ export function drawOrthogonalLine(
   const targetCard = targetEl.closest('.cll-card');
   
   // Вычисляем границы карточек в координатах canvas
-  const sourceCardRight = sourceCard 
-    ? (sourceCard.getBoundingClientRect().right - canvasRect.left) / scale 
+  const sourceCardRect = sourceCard
+    ? (renderCtx ? renderCtx.getRect(sourceCard) : sourceCard.getBoundingClientRect())
+    : null;
+  const targetCardRect = targetCard
+    ? (renderCtx ? renderCtx.getRect(targetCard) : targetCard.getBoundingClientRect())
+    : null;
+  const sourceCardRight = sourceCardRect
+    ? (sourceCardRect.right - canvasRect.left) / scale 
     : startX;
-  const targetCardLeft = targetCard 
-    ? (targetCard.getBoundingClientRect().left - canvasRect.left) / scale 
+  const targetCardLeft = targetCardRect
+    ? (targetCardRect.left - canvasRect.left) / scale 
     : endX;
 
   // Clean Corridor (Чистый Коридор): вертикальный сегмент должен быть строго между карточками
@@ -293,7 +310,7 @@ export function drawOrthogonalLine(
              Q ${midX} ${endY} ${midX + r4 * xDir} ${endY}
              L ${endX} ${endY}`;
 
-      appendEdgePath(svg, pathD, lineKey, isHighlighted, isPropagation);
+      appendEdgePath(svgTarget, pathD, lineKey, isHighlighted, isPropagation);
       return;
     }
   }
@@ -303,7 +320,7 @@ export function drawOrthogonalLine(
   if (Math.abs(startY - endY) < 0.01) {
     const pathD = `M ${startX} ${startY} L ${endX} ${endY}`;
 
-    appendEdgePath(svg, pathD, lineKey, isHighlighted, isPropagation);
+    appendEdgePath(svgTarget, pathD, lineKey, isHighlighted, isPropagation);
     return; // Ранний выход — прямая линия, без ортогональной маршрутизации
   }
 
@@ -349,7 +366,7 @@ export function drawOrthogonalLine(
          Q ${midX} ${endY} ${midX + r} ${endY}
          L ${endX} ${endY}`;
 
-  appendEdgePath(svg, pathD, lineKey, isHighlighted, isPropagation);
+  appendEdgePath(svgTarget, pathD, lineKey, isHighlighted, isPropagation);
 }
 
 /**
@@ -376,7 +393,6 @@ export function drawLines(ctx) {
   const svg = document.getElementById(`cll-svg-${uniqueId}`);
   const canvas = document.getElementById(`cll-canvas-${uniqueId}`);
   if (!svg || !canvas) return;
-  svg.innerHTML = "";
   transitBypassSeq = 0;
   for (let key in sourceOffsets) delete sourceOffsets[key];
   for (let key in targetOffsets) delete targetOffsets[key];
@@ -385,6 +401,16 @@ export function drawLines(ctx) {
   const sourceCounts = {};
   const targetCounts = {};
   const connections = [];
+  const elById = new Map();
+  const rectCache = new Map();
+  const getRect = (el) => {
+    let r = rectCache.get(el);
+    if (!r) {
+      r = el.getBoundingClientRect();
+      rectCache.set(el, r);
+    }
+    return r;
+  };
 
   // Pass 1: Collect everything and get vertical positions
   displayedTables.forEach((targetTableId) => {
@@ -400,8 +426,16 @@ export function drawLines(ctx) {
           const safeSourceCol = sourceCol === "*" ? "star" : sanitizeId(sourceCol);
           const sId = `cll-col-${uniqueId}-${sourceTableId}-${safeSourceCol}`;
 
-          const sEl = document.getElementById(sId);
-          const tEl = document.getElementById(tId);
+          let sEl = elById.get(sId);
+          if (sEl === undefined) {
+            sEl = document.getElementById(sId) || null;
+            elById.set(sId, sEl);
+          }
+          let tEl = elById.get(tId);
+          if (tEl === undefined) {
+            tEl = document.getElementById(tId) || null;
+            elById.set(tId, tEl);
+          }
           if (!sEl || !tEl) return;
 
           // В фокусном режиме пропускаем рёбра к скрытым элементам
@@ -411,14 +445,16 @@ export function drawLines(ctx) {
           if (sCard && sCard.style.display === "none") return;
           if (tCard && tCard.style.display === "none") return;
 
-          const sRect = sEl.getBoundingClientRect();
-          const tRect = tEl.getBoundingClientRect();
+          const sRect = getRect(sEl);
+          const tRect = getRect(tEl);
 
           connections.push({
             sourceTableId,
             targetTableId,
             sourceDomId: sId,
             targetDomId: tId,
+            sourceEl: sEl,
+            targetEl: tEl,
             lineKey: `${sourceTableId}.${sourceCol.toLowerCase()}->${targetTableId}.${targetCol.toLowerCase()}`,
             sourceY: sRect.top,
             targetY: tRect.top,
@@ -431,10 +467,16 @@ export function drawLines(ctx) {
     });
   });
 
-  const canvasRect = canvas.getBoundingClientRect();
+  let canvasRect = canvas.getBoundingClientRect();
   let scale = 1;
   if (canvas.offsetWidth > 0)
     scale = canvasRect.width / canvas.offsetWidth;
+
+  const refreshLayoutMeasurements = () => {
+    rectCache.clear();
+    canvasRect = canvas.getBoundingClientRect();
+    scale = canvas.offsetWidth > 0 ? canvasRect.width / canvas.offsetWidth : 1;
+  };
 
   // ==================================================================================================
   // АРХИТЕКТУРНО ВАЖНАЯ ЛОГИКА ОРТОГОНАЛЬНОЙ МАРШРУТИЗАЦИИ ЛИНИЙ (НЕ ЛОМАТЬ И НЕ ИЗМЕНЯТЬ БЕЗ КРАЙНЕЙ НЕОБХОДИМОСТИ!)
@@ -485,13 +527,13 @@ export function drawLines(ctx) {
 
   // Единственный источник истины для endpoint-ов и решения о прямом ребре.
   const getConnectionGeometry = (c) => {
-    const sourceEl = document.getElementById(c.sourceDomId);
-    const targetEl = document.getElementById(c.targetDomId);
+    const sourceEl = c.sourceEl || elById.get(c.sourceDomId);
+    const targetEl = c.targetEl || elById.get(c.targetDomId);
     if (!sourceEl || !targetEl) return null;
     const targetParents = parentCountByTarget.get(c.targetTableId);
     return getEdgeGeometry(
-      sourceEl.getBoundingClientRect(),
-      targetEl.getBoundingClientRect(),
+      getRect(sourceEl),
+      getRect(targetEl),
       canvasRect,
       scale,
       precalculatedSourceOffsets.get(c.lineKey) || 1,
@@ -545,7 +587,7 @@ export function drawLines(ctx) {
     displayedTables.forEach((tableId) => {
       const card = document.getElementById(`cll-card-${uniqueId}-${tableId}`);
       if (!card || card.style.display === "none") return;
-      const r = card.getBoundingClientRect();
+      const r = getRect(card);
       rects.set(tableId, {
         left:   (r.left   - canvasRect.left) / scale,
         right:  (r.right  - canvasRect.left) / scale,
@@ -558,6 +600,7 @@ export function drawLines(ctx) {
 
   // Первичный проход — целевые коридоры (эквивалент прежней логики)
   applyMargins(new Map(), new Map());
+  refreshLayoutMeasurements();
   const prelimCardRects = collectCardRects();
 
   // ======================================================================
@@ -629,7 +672,10 @@ export function drawLines(ctx) {
 
   // Повторный пересчёт margins с учётом транзитных вертикалей и финальные rect'ы
   applyMargins(transitSourceCounts, straightTransitTargetCounts);
+  refreshLayoutMeasurements();
   const allCardRects = collectCardRects();
+  const svgFragment = document.createDocumentFragment();
+  const renderCtx = { svgTarget: svgFragment, canvasRect, scale, getRect, elById };
 
   // ГЛОБАЛЬНАЯ АЛЛОКАЦИЯ ТРЕКОВ ПО ФАКТИЧЕСКОМУ КАНАЛУ ПЕРЕД ЦЕЛЬЮ.
   // В одном канале все вертикальные сегменты получают уникальные X-треки,
@@ -705,6 +751,8 @@ export function drawLines(ctx) {
           transitCardRects,
           tSrc ? tSrc.idx : 0,
           tSrc ? tSrc.total : 0,
+          false,
+          renderCtx,
         );
       }
     });
@@ -744,10 +792,15 @@ export function drawLines(ctx) {
           transitCardRects,
           tSrc ? tSrc.idx : 0,
           tSrc ? tSrc.total : 0,
+          false,
+          renderCtx,
         );
       }
     });
   });
+
+  svg.innerHTML = "";
+  svg.appendChild(svgFragment);
 }
 
 /**

@@ -167,11 +167,17 @@
             <div class="tb-section-title">Параметры скрипта</div>
             <div class="tb-settings-grid">
                 <div class="tb-form-group">
-                    <label for="tb-join-type-select">Тип соединения по умолчанию:</label>
-                    <select id="tb-join-type-select" class="tb-select">
-                        <option value="LEFT JOIN" selected>LEFT JOIN</option>
-                        <option value="JOIN">JOIN</option>
-                    </select>
+                    <span class="tb-field-label" id="tb-join-type-label">Тип соединения по умолчанию:</span>
+                    <div class="tb-radio-group tb-radio-group--join-type" id="tb-join-type-group" role="radiogroup" aria-labelledby="tb-join-type-label">
+                        <label class="tb-radio-label">
+                            <input type="radio" name="tb-join-type" value="LEFT JOIN" checked>
+                            <span>LEFT JOIN</span>
+                        </label>
+                        <label class="tb-radio-label">
+                            <input type="radio" name="tb-join-type" value="JOIN">
+                            <span>JOIN</span>
+                        </label>
+                    </div>
                 </div>
                 <div class="tb-form-group tb-timeline-group" id="tb-timeline-group" style="display: none;">
                     <div class="tb-timeline-header-line">

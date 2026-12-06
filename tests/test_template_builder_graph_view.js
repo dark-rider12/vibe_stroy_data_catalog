@@ -12,13 +12,15 @@ import {
   templateBuilderState,
   renderTableList,
   clearBuilderTables,
-  setTemplateViewMode,
+  renderOutput,
+  initTemplateBuilder,
 } from "../src/ui/templateBuilder.js";
 import {
   renderGraphView,
   drawGraphEdges,
   getLocalRect,
 } from "../src/ui/templateBuilderGraphView.js";
+import { getJoinStatus } from "../src/utils/sqlJoinInference.js";
 
 function assert(condition, message) {
   if (!condition) {
@@ -105,10 +107,10 @@ function runTests() {
   console.log("ТЕСТИРОВАНИЕ: Template Builder Graph View (Zoom & SVG)");
   console.log("======================================================");
 
-  // 1. Проверка режима по умолчанию и порядка кнопок переключателя
+  // 1. Проверка отсутствия переключателя вида и прямого рендера Graph View
   assert(
-    templateBuilderState.viewMode === "graph",
-    `По умолчанию viewMode должен быть "graph", получено: ${templateBuilderState.viewMode}`
+    templateBuilderState.viewMode === undefined,
+    `Свойство viewMode должно быть удалено, получено: ${templateBuilderState.viewMode}`
   );
 
   templateBuilderState.selectedTables = [
@@ -124,20 +126,15 @@ function runTests() {
 
   renderTableList(listContainer);
 
-  const graphIdx = listContainer.innerHTML.indexOf("Граф связей (схема)");
-  const treeIdx = listContainer.innerHTML.indexOf("Древовидный список");
-  assert(graphIdx !== -1 && treeIdx !== -1, "Обе кнопки переключения вида должны рендериться");
-  assert(graphIdx < treeIdx, "«Граф связей (схема)» должен идти первым перед «Древовидным списком»");
   assert(
-    listContainer.innerHTML.includes('value="graph" checked'),
-    "По умолчанию радиокнопка «Граф связей (схема)» должна быть checked"
+    !listContainer.innerHTML.includes("tb-view-mode-bar") && !listContainer.innerHTML.includes("Древовидный список"),
+    "Переключатель режима и вкладка «Древовидный список» должны быть полностью удалены"
   );
-
-  setTemplateViewMode("tree");
-  assert(templateBuilderState.viewMode === "tree", "Переключение в режим tree должно работать");
-  setTemplateViewMode("graph");
-  assert(templateBuilderState.viewMode === "graph", "Возврат в режим graph должен работать");
-  console.log("  ✓ 1. Режим по умолчанию «Граф связей (схема)» и порядок кнопок корректны");
+  assert(
+    listContainer.innerHTML.includes('id="tb-view-content"') && viewContentMock.innerHTML.includes("tb-graph-view-container"),
+    "renderTableList должен напрямую рендерить Graph View внутри #tb-view-content"
+  );
+  console.log("  ✓ 1. Переключатель и «Древовидный список» удалены, по умолчанию рендерится Graph View");
 
   // 2. Проверка отрисовки длинного графа (> 520px) без обрезки нижней стрелки
   const canvasEl = makeMockElement({
@@ -360,6 +357,152 @@ function runTests() {
   global.window.addEventListener = prevWinAdd;
   global.window.removeEventListener = prevWinRem;
   console.log("  ✓ 4. Pan & Zoom (wheel, zoom-in, zoom-out, fit, сброс, защита draggable) работают корректно");
+
+  // 5. Проверка сигнального выделения при отсутствии связи (unresolved / warning / ok)
+  assert(getJoinStatus(null, true) === "ok", "Базовая таблица всегда имеет статус ok");
+  assert(
+    getJoinStatus({ condition: "ad.account_id = cd.account_id", missingTables: [], bridgeSuggestions: [] }, false) === "ok",
+    "Валидное условие ON должно иметь статус ok"
+  );
+  assert(
+    getJoinStatus({ condition: "/* TODO: укажите условие соединения с ad */", missingTables: [], bridgeSuggestions: [] }, false) === "unresolved",
+    "Условие с TODO без мостов должно иметь статус unresolved"
+  );
+  assert(
+    getJoinStatus({ condition: "/* TODO: укажите условие */", missingTables: [], bridgeSuggestions: [{ bridgeTables: [{ db: "dds", schema: "core", table: "bridge" }] }] }, false) === "warning",
+    "Условие с TODO при наличии моста должно иметь статус warning"
+  );
+  assert(
+    getJoinStatus({ condition: "br.id = t.id", missingTables: [{ db: "dds", schema: "core", table: "br" }], bridgeSuggestions: [] }, false) === "warning",
+    "Условие с недостающей промежуточной таблицей должно иметь статус warning"
+  );
+
+  // Проверим HTML Graph View и Tree Cards для unresolved/warning узлов
+  const baseNode = {
+    key: "dds.core.ad",
+    isBase: true,
+    alias: "ad",
+    table: { db: "dds", schema: "core", table: "account_detail" },
+    joinInfo: null,
+    children: [],
+  };
+  const unresolvedNode = {
+    key: "dds.core.rss",
+    isBase: false,
+    parentKey: "dds.core.ad",
+    alias: "rss",
+    table: { db: "dds", schema: "core", table: "ref_source_system" },
+    joinInfo: {
+      joinType: "LEFT JOIN",
+      joinedWith: baseNode.table,
+      condition: "/* TODO: укажите условие соединения с ad (account_detail) */",
+      availableSources: [],
+      missingTables: [],
+      bridgeSuggestions: [],
+    },
+    children: [],
+  };
+  const warningNode = {
+    key: "dds.core.br",
+    isBase: false,
+    parentKey: "dds.core.ad",
+    alias: "br",
+    table: { db: "dds", schema: "core", table: "bridge_child" },
+    joinInfo: {
+      joinType: "LEFT JOIN",
+      joinedWith: baseNode.table,
+      condition: "/* TODO: укажите условие */",
+      availableSources: [],
+      missingTables: [],
+      bridgeSuggestions: [
+        { bridgeTables: [{ db: "dds", schema: "core", table: "link_tbl" }], previewChain: "ad → link_tbl → br" },
+      ],
+    },
+    children: [],
+  };
+  baseNode.children = [unresolvedNode, warningNode];
+
+  const signalTree = {
+    root: baseNode,
+    nodesByKey: new Map([
+      [baseNode.key, baseNode],
+      [unresolvedNode.key, unresolvedNode],
+      [warningNode.key, warningNode],
+    ]),
+    flatTreeList: [baseNode, unresolvedNode, warningNode],
+  };
+
+  const graphHtmlHolder = makeMockElement();
+  renderGraphView(graphHtmlHolder, { tree: signalTree, state: { baseTableKey: baseNode.key } });
+  assert(graphHtmlHolder.innerHTML.includes("tb-graph-card--unresolved"), "Graph View должен добавлять tb-graph-card--unresolved");
+  assert(graphHtmlHolder.innerHTML.includes("tb-graph-port--error"), "Graph View должен добавлять tb-graph-port--error");
+  assert(graphHtmlHolder.innerHTML.includes("tb-graph-condition-pill--error"), "Graph View должен добавлять tb-graph-condition-pill--error");
+  assert(graphHtmlHolder.innerHTML.includes("tb-graph-fallback-hint--error"), "Graph View должен показывать сигнальное предупреждение для TODO");
+  assert(graphHtmlHolder.innerHTML.includes("tb-graph-card--warning"), "Graph View должен добавлять tb-graph-card--warning для моста");
+
+  // Проверим цвета и пунктир рёбер в drawGraphEdges
+  const sigCanvas = makeMockElement({ id: "tb-graph-canvas", offsetWidth: 800, offsetHeight: 400 });
+  const sigSvg = makeMockElement({ id: "tb-graph-svg-canvas" });
+  const sigEdges = makeMockElement({ id: "tb-graph-svg-edges" });
+  const sigContainer = makeMockElement();
+  sigContainer.childrenMap["#tb-graph-canvas"] = sigCanvas;
+  sigContainer.childrenMap["#tb-graph-svg-canvas"] = sigSvg;
+  sigContainer.childrenMap["#tb-graph-svg-edges"] = sigEdges;
+  sigCanvas.childrenMap["#tb-gnode-dds_core_ad"] = makeMockElement({ offsetLeft: 200, offsetTop: 20, offsetWidth: 310, offsetHeight: 90, offsetParent: sigCanvas });
+  sigCanvas.childrenMap["#tb-gnode-dds_core_rss"] = makeMockElement({ offsetLeft: 50, offsetTop: 180, offsetWidth: 310, offsetHeight: 150, offsetParent: sigCanvas });
+  sigCanvas.childrenMap["#tb-gnode-dds_core_br"] = makeMockElement({ offsetLeft: 400, offsetTop: 180, offsetWidth: 310, offsetHeight: 150, offsetParent: sigCanvas });
+  drawGraphEdges(sigContainer, signalTree);
+  assert(sigEdges.innerHTML.includes('tb-graph-edge-path--unresolved') && sigEdges.innerHTML.includes('stroke="#ef4444"') && sigEdges.innerHTML.includes('stroke-dasharray="6 4"'), "Неразрешённая связь должна рисоваться красной пунктирной стрелкой");
+  assert(sigEdges.innerHTML.includes('tb-graph-edge-path--warning') && sigEdges.innerHTML.includes('stroke="#f59e0b"'), "Связь с мостом должна рисоваться янтарной пунктирной стрелкой");
+
+  // Проверим renderOutput с TODO и без TODO
+  const outHolder = makeMockElement();
+  templateBuilderState.generatedSql = "SELECT *\nFROM dds.core.account_detail ad\nLEFT JOIN dds.core.ref_source_system rss /* TODO: укажите условие */";
+  renderOutput(outHolder);
+  assert(outHolder.innerHTML.includes("tb-result-warning"), "renderOutput должен выводить баннер tb-result-warning при наличии /* TODO");
+
+  templateBuilderState.generatedSql = "SELECT *\nFROM dds.core.account_detail ad\nLEFT JOIN dds.core.account_rest ar ON ad.account_id = ar.account_id";
+  renderOutput(outHolder);
+  assert(!outHolder.innerHTML.includes("tb-result-warning"), "renderOutput не должен выводить баннер при валидном SQL без TODO");
+  clearBuilderTables();
+  console.log("  ✓ 5. Сигнальное выделение unresolved/warning в Graph View, SVG-линиях и блоке SQL работает корректно");
+
+  // 6. Проверка замены выпадающего списка типа JOIN на радиокнопки
+  const indexTpl = fs.readFileSync(path.resolve("templates/index.html"), "utf8");
+  assert(!indexTpl.includes("tb-join-type-select"), "Выпадающий список tb-join-type-select должен быть удалён из templates/index.html");
+  assert(
+    indexTpl.includes('id="tb-join-type-group"') &&
+      indexTpl.includes('name="tb-join-type"') &&
+      indexTpl.includes('value="LEFT JOIN" checked') &&
+      indexTpl.includes('value="JOIN"'),
+    "В templates/index.html должны быть радиокнопки LEFT JOIN (checked по умолчанию) и JOIN"
+  );
+  assert(templateBuilderState.defaultJoinType === "LEFT JOIN", "По умолчанию defaultJoinType должен быть LEFT JOIN");
+
+  const radioLeft = makeMockElement({ id: "radio-left" });
+  radioLeft.value = "LEFT JOIN";
+  radioLeft.checked = true;
+  const radioJoin = makeMockElement({ id: "radio-join" });
+  radioJoin.value = "JOIN";
+  radioJoin.checked = false;
+
+  const prevDocQSA = global.document.querySelectorAll;
+  global.document.querySelectorAll = (sel) => (sel === 'input[name="tb-join-type"]' ? [radioLeft, radioJoin] : []);
+  try {
+    initTemplateBuilder();
+    radioLeft.checked = false;
+    radioJoin.checked = true;
+    radioJoin.dispatchEvent("change", { target: radioJoin });
+    assert(templateBuilderState.defaultJoinType === "JOIN", "Переключение радиокнопки должно менять defaultJoinType на JOIN");
+
+    radioJoin.checked = false;
+    radioLeft.checked = true;
+    radioLeft.dispatchEvent("change", { target: radioLeft });
+    assert(templateBuilderState.defaultJoinType === "LEFT JOIN", "Обратное переключение должно возвращать defaultJoinType в LEFT JOIN");
+  } finally {
+    global.document.querySelectorAll = prevDocQSA;
+  }
+  console.log("  ✓ 6. Радиокнопки типа соединения по умолчанию (LEFT JOIN / JOIN) работают корректно");
 
   console.log("\n======================================================");
   console.log("✓ ВСЕ ТЕСТЫ GRAPH VIEW УСПЕШНО ПРОЙДЕНЫ!");

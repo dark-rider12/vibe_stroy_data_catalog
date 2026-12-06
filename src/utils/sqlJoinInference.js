@@ -1962,6 +1962,28 @@ export function buildJoinPlan(tables, options = {}) {
 }
 
 /**
+ * Определяет статус готовности JOIN-условия для узла дерева/графа:
+ * - 'ok'         — валидное условие ON найдено и все таблицы присутствуют;
+ * - 'warning'    — требуется промежуточная таблица (есть bridgeSuggestions или missingTables);
+ * - 'unresolved' — связь не найдена (TODO-заглушка или пустое условие без мостов), SQL не запустится.
+ *
+ * @param {object|null} planItem
+ * @param {boolean} [isBase=false]
+ * @returns {'ok'|'warning'|'unresolved'}
+ */
+export function getJoinStatus(planItem, isBase = false) {
+  if (isBase || !planItem) return "ok";
+  const condition = (planItem.condition || "").trim();
+  const hasTodo = !condition || condition.includes("/* TODO");
+  const hasMissing = Array.isArray(planItem.missingTables) && planItem.missingTables.length > 0;
+  const hasBridges = Array.isArray(planItem.bridgeSuggestions) && planItem.bridgeSuggestions.length > 0;
+
+  if (!hasTodo && !hasMissing) return "ok";
+  if (hasBridges || hasMissing) return "warning";
+  return "unresolved";
+}
+
+/**
  * Преобразует плоский joinPlan в древовидную иерархическую структуру (Join Tree).
  * @param {object} fromTable - базовая таблица (FROM)
  * @param {Array<object>} joinPlan - план соединений из buildJoinPlan

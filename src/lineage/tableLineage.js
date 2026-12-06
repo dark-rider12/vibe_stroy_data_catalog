@@ -41,6 +41,7 @@ import {
   selectAllEligibleDescendants,
   resetRebuildFlow,
   openRebuildSqlModal,
+  openExtractModal,
 } from "./tableLineageRebuild.js";
 import {
   formatCardDate,
@@ -60,6 +61,7 @@ export {
   selectAllEligibleDescendants,
   resetRebuildFlow,
   openRebuildSqlModal,
+  openExtractModal,
   toggleStaleMode,
   openStaleModal,
   closeStaleModal,
@@ -73,6 +75,7 @@ if (typeof window !== "undefined") {
   window.selectAllEligibleDescendants = selectAllEligibleDescendants;
   window.resetRebuildFlow = resetRebuildFlow;
   window.openRebuildSqlModal = openRebuildSqlModal;
+  window.openExtractModal = openExtractModal;
   window.toggleStaleMode = toggleStaleMode;
   window.openStaleModal = openStaleModal;
   window.closeStaleModal = closeStaleModal;

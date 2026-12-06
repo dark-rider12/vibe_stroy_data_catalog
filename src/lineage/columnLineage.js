@@ -42,6 +42,11 @@ export function openColumnLineage(uniqueId, columnName) {
   rIC(() => {
     try {
       renderColumnLineage(uniqueId, columnName);
+    } catch (err) {
+      console.error("Column Lineage rendering error:", err);
+      if (pane) {
+        pane.innerHTML = '<div class="empty-pane">Ошибка при построении Column-Level Lineage.</div>';
+      }
     } finally {
       if (spinner) spinner.style.display = "none";
     }
@@ -61,9 +66,13 @@ export function renderColumnLineage(uniqueId, columnName) {
     cleanupTablePropagation(uniqueId);
   }
 
-  const parts = uniqueId.split("-");
-  if (parts.length !== 3) return;
-  const [dbTarget, schemaTarget, nameTarget] = parts;
+  const firstDash = uniqueId.indexOf("-");
+  const secondDash = firstDash !== -1 ? uniqueId.indexOf("-", firstDash + 1) : -1;
+  if (firstDash === -1 || secondDash === -1) return;
+  const dbTarget = uniqueId.slice(0, firstDash);
+  const schemaTarget = uniqueId.slice(firstDash + 1, secondDash);
+  const nameTarget = uniqueId.slice(secondDash + 1);
+  if (!dbTarget || !schemaTarget || !nameTarget) return;
   const centerTableId = `${dbTarget}.${schemaTarget}.${nameTarget}`;
 
   const centerTableInfo =
@@ -112,9 +121,16 @@ export function renderColumnLineage(uniqueId, columnName) {
 
   let minDepth = 0,
     maxDepth = 0;
-  layersMap.forEach((depth) => {
+  const tablesByDepth = new Map();
+  layersMap.forEach((depth, id) => {
     if (depth < minDepth) minDepth = depth;
     if (depth > maxDepth) maxDepth = depth;
+    let list = tablesByDepth.get(depth);
+    if (!list) {
+      list = [];
+      tablesByDepth.set(depth, list);
+    }
+    list.push(id);
   });
 
   // Count edges per corridor to calculate dynamic gaps
@@ -135,11 +151,9 @@ export function renderColumnLineage(uniqueId, columnName) {
 
   let layoutHtml = "";
   for (let d = minDepth; d <= maxDepth; d++) {
-    const tablesAtDepth = Array.from(layersMap.entries())
-      .filter(([id, depth]) => depth === d)
-      .map(([id]) => id);
+    const tablesAtDepth = tablesByDepth.get(d);
 
-    if (tablesAtDepth.length > 0) {
+    if (tablesAtDepth && tablesAtDepth.length > 0) {
       const layerHtml = tablesAtDepth
         .map((id) => buildCardLocal(id, id === centerTableId))
         .join("");
@@ -702,15 +716,19 @@ export function renderColumnLineage(uniqueId, columnName) {
 
   // Initial render
   const runInitial = () => {
-    saveOriginalLayerGaps(pane);
-    applyFocusMode(pane, highlightedCols, focusMode);
-    updateLayerGaps(pane, focusMode, EDGE_BEND_DISTANCE_SOURCE, MIN_TRACK_GAP, EDGE_BEND_DISTANCE_TARGET);
-    optimizeLocal();
-    void pane.offsetHeight;
-    requestAnimationFrame(() => {
-      drawLinesLocal();
-      drawPropagationEdgesLocal();
-    });
+    try {
+      saveOriginalLayerGaps(pane);
+      applyFocusMode(pane, highlightedCols, focusMode);
+      updateLayerGaps(pane, focusMode, EDGE_BEND_DISTANCE_SOURCE, MIN_TRACK_GAP, EDGE_BEND_DISTANCE_TARGET);
+      optimizeLocal();
+      void pane.offsetHeight;
+      requestAnimationFrame(() => {
+        drawLinesLocal();
+        drawPropagationEdgesLocal();
+      });
+    } catch (err) {
+      console.error("Column Lineage initial layout error:", err);
+    }
   };
 
   setTimeout(() => {

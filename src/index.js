@@ -20,6 +20,7 @@ import {
   selectPreviousLayerParents,
   resetRebuildFlow,
   openRebuildSqlModal,
+  openExtractModal,
 } from "./lineage/tableLineageRebuild.js";
 import {
   toggleStaleMode,
@@ -60,6 +61,7 @@ window.selectAllEligibleDescendants = selectAllEligibleDescendants;
 window.selectPreviousLayerParents = selectPreviousLayerParents;
 window.resetRebuildFlow = resetRebuildFlow;
 window.openRebuildSqlModal = openRebuildSqlModal;
+window.openExtractModal = openExtractModal;
 window.toggleStaleMode = toggleStaleMode;
 window.isStaleModeActive = isStaleModeActive;
 window.openStaleModal = openStaleModal;

@@ -411,10 +411,19 @@ def compute_dq_metadata(catalog: dict):
                 pk = table_info.get("primary_key")
                 pk_cols = [c.lower() for c in pk["columns"]] if (pk and pk.get("columns")) else []
                 u_cons = table_info.get("unique_constraints", [])
-                u_cols = []
-                for u in u_cons:
-                    u_cols.extend([c.lower() for c in u.get("columns", [])])
+                u_cols = {
+                    u["columns"][0].lower()
+                    for u in u_cons
+                    if len(u.get("columns", [])) == 1
+                }
                 indexes = table_info.get("indexes", [])
+                u_idx_cols = set()
+                for idx in indexes:
+                    m = re.search(r'CREATE\s+UNIQUE\s+INDEX\s+[^\s]+\s+ON\s+.*?\((.*?)\)', idx, re.IGNORECASE)
+                    if m:
+                        idx_cols = [c.strip().strip('"').lower() for c in m.group(1).split(',')]
+                        if len(idx_cols) == 1 and idx_cols[0]:
+                            u_idx_cols.add(idx_cols[0])
 
                 col_constraints = {}
                 for col in columns:
@@ -423,13 +432,8 @@ def compute_dq_metadata(catalog: dict):
                     b_type = None
                     if c_lower in pk_cols:
                         b_type = "PRIMARY KEY"
-                    elif c_lower in u_cols:
+                    elif c_lower in u_cols or c_lower in u_idx_cols:
                         b_type = "UNIQUE INDEX"
-                    else:
-                        for idx in indexes:
-                            if "UNIQUE INDEX" in idx.upper() and c_lower in idx.lower():
-                                b_type = "UNIQUE INDEX"
-                                break
                     if b_type:
                         col_constraints[c_name] = b_type
 
