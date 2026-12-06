@@ -18,7 +18,7 @@
     "build:js": "esbuild src/index.js --bundle --outfile=static/main.js --minify && node scripts/postbuild.js",
     "logo": "node scripts/postbuild.js --logo-only",
     "build:html": "python3 generate_catalog.py",
-    "test": "npm run test:lineage && node tests/test_table_lineage_rule18.js && node tests/test_template_builder_graph_view.js && node tests/test_table_filter_autocomplete.js && node tests/test_sql_join_inference.js && node tests/test_duplicate_protection_export.js && node tests/test_column_propagation.js && node tests/test_sql_enhancer.js && node tests/test_column_lineage_perf.js && node tests/test_rebuild_parents.js && node tests/test_rebuild_extract.js",
+    "test": "npm run test:lineage && node tests/test_table_lineage_rule18.js && node tests/test_table_lineage_perf.js && node tests/test_template_builder_graph_view.js && node tests/test_table_filter_autocomplete.js && node tests/test_sql_join_inference.js && node tests/test_duplicate_protection_export.js && node tests/test_column_propagation.js && node tests/test_sql_enhancer.js && node tests/test_column_lineage_perf.js && node tests/test_rebuild_parents.js && node tests/test_rebuild_extract.js",
     "test:lineage": "esbuild tests/verify_lineages.js --bundle --outfile=tests/.run_test.cjs --platform=node && node tests/.run_test.cjs"
   },
   "keywords": [],

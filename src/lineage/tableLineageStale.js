@@ -169,8 +169,9 @@ export function applyStaleAnalysis(canvas, uniqueId) {
 
   // 4. Каскадное распространение Stale вниз по графу потомков (Downstream cascade)
   const q = Array.from(directStale);
-  while (q.length > 0) {
-    const cur = q.shift();
+  let qHead = 0;
+  while (qHead < q.length) {
+    const cur = q[qHead++];
     const children = childrenMap.get(cur) || [];
     for (const nextId of children) {
       if (!inst.staleNodes.has(nextId)) {
@@ -211,16 +212,25 @@ export function applyStaleAnalysis(canvas, uniqueId) {
   // 6. Визуализация связей: окрашивание путей в оранжевый цвет
   const svg = canvas.querySelector(".lineage-svg");
   if (svg) {
-    // Вспомогательная функция проверки принадлежности ребра к stale
-    // (учитывает возможные промежуточные vnodes)
-    svg.querySelectorAll("path.ln-edge-line").forEach((path) => {
+    const allEdgeLines = svg.querySelectorAll("path.ln-edge-line");
+    const vnodePrev = new Map();
+    const vnodeNext = new Map();
+    allEdgeLines.forEach((p) => {
+      const src = p.dataset.source;
+      const tgt = p.dataset.target;
+      if (!src || !tgt) return;
+      if (tgt.startsWith("vnode-") && !vnodePrev.has(tgt)) vnodePrev.set(tgt, src);
+      if (src.startsWith("vnode-") && !vnodeNext.has(src)) vnodeNext.set(src, tgt);
+    });
+
+    allEdgeLines.forEach((path) => {
       const src = path.dataset.source;
       const tgt = path.dataset.target;
       if (!src || !tgt) return;
 
-      // Раскрутка реального источника и цели ребра сквозь vnode
-      const realSrc = resolveRealNode(src, "up", svg);
-      const realTgt = resolveRealNode(tgt, "down", svg);
+      // Раскрутка реального источника и цели ребра сквозь vnode за O(1) на шаг
+      const realSrc = resolveRealNode(src, "up", vnodePrev);
+      const realTgt = resolveRealNode(tgt, "down", vnodeNext);
 
       if (
         inst.staleEdges.has(`${realSrc}|${realTgt}`) ||
@@ -244,16 +254,14 @@ export function applyStaleAnalysis(canvas, uniqueId) {
 /**
  * Раскручивает vnode-цепочку до реального имени таблицы
  */
-function resolveRealNode(nodeId, direction, svg) {
+function resolveRealNode(nodeId, direction, vnodeMap) {
   if (!nodeId || !nodeId.startsWith("vnode-")) return nodeId;
   let cur = nodeId;
   let safety = 0;
   while (cur.startsWith("vnode-") && safety++ < 30) {
-    const attr = direction === "up" ? "target" : "source";
-    const nextAttr = direction === "up" ? "source" : "target";
-    const p = svg.querySelector(`path.ln-edge-line[data-${attr}="${cur}"]`);
-    if (!p) break;
-    cur = p.dataset[nextAttr];
+    const nxt = vnodeMap.get(cur);
+    if (!nxt) break;
+    cur = nxt;
   }
   return cur;
 }

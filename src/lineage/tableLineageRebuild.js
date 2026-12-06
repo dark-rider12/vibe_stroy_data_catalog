@@ -1175,7 +1175,7 @@ export function openExtractModal(uniqueId) {
     <div class="rebuild-modal-card rebuild-extract-card">
       <div class="rebuild-modal-header">
         <div class="rebuild-modal-title-group">
-          <h3 class="rebuild-modal-title"><span class="rebuild-modal-brand rebuild-extract-brand">GravityFlow · Extract</span></h3>
+          <h3 class="rebuild-modal-title"><span class="rebuild-modal-brand rebuild-extract-brand">GravityFlow</span></h3>
           <p class="rebuild-modal-subtitle">Таблицы сырого слоя (<code>cft_z_*</code>) для запуска экстракта</p>
         </div>
         <button class="rebuild-modal-close-btn" title="Закрыть">✕</button>

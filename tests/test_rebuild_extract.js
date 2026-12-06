@@ -418,6 +418,10 @@ async function runTests() {
         const overlay = body.querySelector('.rebuild-modal-overlay');
         assert.ok(overlay, 'Expected Extract modal overlay appended to document.body');
         assert.ok(
+            overlay.innerHTML.includes('>GravityFlow<') && !overlay.innerHTML.includes('GravityFlow · Extract'),
+            'Expected Extract modal brand title to show only GravityFlow'
+        );
+        assert.ok(
             overlay.innerHTML.includes('id="rebuild-extract-text-extract_modal"'),
             'Expected Extract text pre block'
         );

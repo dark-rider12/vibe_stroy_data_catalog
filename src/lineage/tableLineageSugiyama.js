@@ -214,11 +214,34 @@ export async function optimizeSugiyamaLayout(
   let bestLayers = {};
   let minTotalCrossings = Infinity;
   let minCost = Infinity;
+  let lastYield = typeof performance !== "undefined" ? performance.now() : Date.now();
+
+  // Вспомогательная функция минимума позиции без аллокации массивов
+  const minNeighborPos = (list, posMap, fallback = 0) => {
+    let m = Infinity;
+    for (let k = 0; k < list.length; k++) {
+      const v = posMap.get(list[k]) || 0;
+      if (v < m) m = v;
+    }
+    return m === Infinity ? fallback : m;
+  };
+  const minNeighborPosDefined = (list, posMap) => {
+    let m = Infinity;
+    for (let k = 0; k < list.length; k++) {
+      const v = posMap.get(list[k]) ?? 0;
+      if (v < m) m = v;
+    }
+    return m === Infinity ? 0 : m;
+  };
 
   for (let initIdx = 0; initIdx < initializations.length; initIdx++) {
     const initPct = 10 + Math.round((initIdx / initializations.length) * 78);
-    reportProgress(initPct, `Оптимизация схемы данных… ${initPct}%`);
-    await yieldToBrowser();
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (initIdx === 0 || now - lastYield >= 16) {
+      reportProgress(initPct, `Оптимизация схемы данных… ${initPct}%`);
+      await yieldToBrowser();
+      lastYield = typeof performance !== "undefined" ? performance.now() : Date.now();
+    }
 
     let testLayers = {};
     for (let i = 0; i <= maxLayer; i++) {
@@ -271,8 +294,8 @@ export async function optimizeSugiyamaLayout(
           const aR = neighborsRight[a] || [];
           const bR = neighborsRight[b] || [];
           if (aR.length > 0 && bR.length > 0) {
-            const aTargetPos = Math.min(...aR.map((nb) => testPositions.get(nb) ?? 0));
-            const bTargetPos = Math.min(...bR.map((nb) => testPositions.get(nb) ?? 0));
+            const aTargetPos = minNeighborPosDefined(aR, testPositions);
+            const bTargetPos = minNeighborPosDefined(bR, testPositions);
             if (Math.abs(aTargetPos - bTargetPos) > 0.0001) {
               return aTargetPos - bTargetPos;
             }
@@ -316,7 +339,7 @@ export async function optimizeSugiyamaLayout(
                 (nb) => (neighborsLeft[nb] || []).length === 1
               );
               const anchor = dedicated.length > 0
-                ? Math.min(...dedicated.map((nb) => testPositions.get(nb) || 0))
+                ? minNeighborPos(dedicated, testPositions)
                 : nPos[0];
 
               val = useMedian
@@ -333,8 +356,8 @@ export async function optimizeSugiyamaLayout(
           const aL = neighborsLeft[a] || [];
           const bL = neighborsLeft[b] || [];
           if (aL.length > 0 && bL.length > 0) {
-            const aSrcPos = Math.min(...aL.map((nb) => testPositions.get(nb) ?? 0));
-            const bSrcPos = Math.min(...bL.map((nb) => testPositions.get(nb) ?? 0));
+            const aSrcPos = minNeighborPosDefined(aL, testPositions);
+            const bSrcPos = minNeighborPosDefined(bL, testPositions);
             if (Math.abs(aSrcPos - bSrcPos) > 0.0001) {
               return aSrcPos - bSrcPos;
             }
@@ -345,69 +368,137 @@ export async function optimizeSugiyamaLayout(
       }
     }
 
-    // Sifting Pass (2 прохода)
+    // Вычисление вектора дельты пересечений для одной стороны слоя (L_left -> L или L -> L_right)
+    const accumulateSideDelta = (sideEdges, sideLen, node, isLeftSide, restIdx, delta, posMap) => {
+      if (sideEdges.length < 2 || sideLen === 0) return;
+      const nodePos = [];
+      for (let eIdx = 0; eIdx < sideEdges.length; eIdx++) {
+        const e = sideEdges[eIdx];
+        if ((isLeftSide ? e.target : e.source) === node) {
+          nodePos.push(posMap.get(isLeftSide ? e.source : e.target) || 0);
+        }
+      }
+      if (nodePos.length === 0) return;
+
+      const cnt = new Int32Array(sideLen);
+      for (let k = 0; k < nodePos.length; k++) {
+        const x = nodePos[k];
+        if (x >= 0 && x < sideLen) cnt[x]++;
+      }
+      const diff = new Int32Array(sideLen);
+      let less = 0;
+      const totalNode = nodePos.length;
+      for (let x = 0; x < sideLen; x++) {
+        const cAtX = cnt[x];
+        diff[x] = less - (totalNode - less - cAtX);
+        less += cAtX;
+      }
+      for (let eIdx = 0; eIdx < sideEdges.length; eIdx++) {
+        const e = sideEdges[eIdx];
+        const nodeEnd = isLeftSide ? e.target : e.source;
+        if (nodeEnd === node) continue;
+        const oIdx = restIdx.get(nodeEnd);
+        if (oIdx !== undefined) {
+          const otherPos = posMap.get(isLeftSide ? e.source : e.target) || 0;
+          delta[oIdx] += diff[otherPos >= 0 && otherPos < sideLen ? otherPos : 0];
+        }
+      }
+    };
+
+    // Sifting Pass (2 прохода): инкрементальный подсчёт дельты пересечений за O(L*(L+m))
     for (let pass = 0; pass < SIFTING_PASSES; pass++) {
       let changed = false;
       for (let i = 0; i <= maxLayer; i++) {
         if (!testLayers[i] || testLayers[i].length < 2) continue;
         let L = testLayers[i];
+        const L_left = testLayers[i - 1];
+        const L_right = testLayers[i + 1];
+        const leftEdges = L_left && L_left.length > 0 ? (layerPairEdges[i] || []) : [];
+        const rightEdges = L_right && L_right.length > 0 ? (layerPairEdges[i + 1] || []) : [];
+        const ML = L_left ? L_left.length : 0;
+        const MR = L_right ? L_right.length : 0;
 
         for (let j = 0; j < L.length; j++) {
           const node = L[j];
           L.splice(j, 1);
+          const K = L.length;
+
+          const restIdx = new Map();
+          for (let k = 0; k < K; k++) restIdx.set(L[k], k);
+
+          const delta = new Int32Array(K);
+          accumulateSideDelta(leftEdges, ML, node, true, restIdx, delta, testPositions);
+          accumulateSideDelta(rightEdges, MR, node, false, restIdx, delta, testPositions);
+
+          // Предрасчёт позиций соседей и якоря для O(1) оценки totalDist на каждом p
+          const leftNeighbors = neighborsLeft[node] || [];
+          const rightNeighbors = neighborsRight[node] || [];
+          const nbPos = [];
+          let sumAll = 0;
+          for (let k = 0; k < leftNeighbors.length; k++) {
+            const nb = leftNeighbors[k];
+            if (testPositions.has(nb)) {
+              const v = testPositions.get(nb);
+              nbPos.push(v);
+              sumAll += v;
+            }
+          }
+          for (let k = 0; k < rightNeighbors.length; k++) {
+            const nb = rightNeighbors[k];
+            if (testPositions.has(nb)) {
+              const v = testPositions.get(nb);
+              nbPos.push(v);
+              sumAll += v;
+            }
+          }
+          nbPos.sort((a, b) => a - b);
+          const D = nbPos.length;
+
+          let hasAnchor = false;
+          let anchor = 0;
+          if (leftNeighbors.length > 0) {
+            hasAnchor = true;
+            anchor = minNeighborPos(leftNeighbors, testPositions);
+          } else if (rightNeighbors.length > 0) {
+            hasAnchor = true;
+            let dedMin = Infinity;
+            for (let k = 0; k < rightNeighbors.length; k++) {
+              const nb = rightNeighbors[k];
+              if ((neighborsLeft[nb] || []).length === 1) {
+                const v = testPositions.get(nb) || 0;
+                if (v < dedMin) dedMin = v;
+              }
+            }
+            anchor = dedMin !== Infinity ? dedMin : minNeighborPos(rightNeighbors, testPositions);
+          }
 
           let bestPos = 0;
           let minC = Infinity;
           let minLength = Infinity;
+          let runningC = 0;
+          let ptr = 0;
+          let prefSum = 0;
 
-          for (let p = 0; p <= L.length; p++) {
-            L.splice(p, 0, node);
-            L.forEach((n, idx) => testPositions.set(n, idx));
-
-            const L_left = testLayers[i - 1];
-            const L_right = testLayers[i + 1];
-            const c =
-              countCrossings(L_left, L, testPositions, i, layerPairEdges) +
-              countCrossings(L, L_right, testPositions, i + 1, layerPairEdges);
-
-            // Tie-breaker: Minimize edge length + anchor distance
-            let totalDist = 0;
-            const leftNeighbors = neighborsLeft[node] || [];
-            leftNeighbors.forEach((nb) => {
-              if (testPositions.has(nb)) {
-                totalDist += Math.abs(testPositions.get(nb) - p);
-              }
-            });
-            const rightNeighbors = neighborsRight[node] || [];
-            rightNeighbors.forEach((nb) => {
-              if (testPositions.has(nb)) {
-                totalDist += Math.abs(testPositions.get(nb) - p);
-              }
-            });
-
-            // Дополнительный штраф за отклонение от якорного родителя / якорного потомка
-            if (leftNeighbors.length > 0) {
-              const anchor = Math.min(...leftNeighbors.map((nb) => testPositions.get(nb) || 0));
-              totalDist += Math.abs(p - anchor) * SUGIYAMA_GRAVITY_WEIGHT;
-            } else if (rightNeighbors.length > 0) {
-              const dedicated = rightNeighbors.filter(
-                (nb) => (neighborsLeft[nb] || []).length === 1
-              );
-              const targetList = dedicated.length > 0 ? dedicated : rightNeighbors;
-              const anchor = Math.min(...targetList.map((nb) => testPositions.get(nb) || 0));
+          for (let p = 0; p <= K; p++) {
+            if (p > 0) runningC += delta[p - 1];
+            while (ptr < D && nbPos[ptr] <= p) {
+              prefSum += nbPos[ptr];
+              ptr++;
+            }
+            let totalDist = (2 * ptr - D) * p + sumAll - 2 * prefSum;
+            if (hasAnchor) {
               totalDist += Math.abs(p - anchor) * SUGIYAMA_GRAVITY_WEIGHT;
             }
 
-            if (c < minC || (c === minC && totalDist < minLength)) {
-              minC = c;
+            if (runningC < minC || (runningC === minC && totalDist < minLength)) {
+              minC = runningC;
               minLength = totalDist;
               bestPos = p;
             }
-            L.splice(p, 1);
           }
 
           L.splice(bestPos, 0, node);
-          L.forEach((n, idx) => testPositions.set(n, idx));
+          for (let k = 0; k < L.length; k++) testPositions.set(L[k], k);
           if (bestPos !== j) changed = true;
         }
       }
@@ -430,7 +521,7 @@ export async function optimizeSugiyamaLayout(
         if (n.startsWith("vnode-")) return;
         const parents = neighborsLeft[n];
         if (!parents || parents.length === 0) return;
-        const minP = Math.min(...parents.map((p) => testPositions.get(p) || 0));
+        const minP = minNeighborPos(parents, testPositions);
         topAlignPenalty += Math.abs((testPositions.get(n) || 0) - minP);
       });
     }
@@ -439,9 +530,15 @@ export async function optimizeSugiyamaLayout(
         if (n.startsWith("vnode-")) return;
         const children = neighborsRight[n];
         if (!children || children.length === 0) return;
-        const dedicated = children.filter((ch) => (neighborsLeft[ch] || []).length === 1);
-        const targetList = dedicated.length > 0 ? dedicated : children;
-        const minC = Math.min(...targetList.map((ch) => testPositions.get(ch) || 0));
+        let dedMin = Infinity;
+        for (let k = 0; k < children.length; k++) {
+          const ch = children[k];
+          if ((neighborsLeft[ch] || []).length === 1) {
+            const v = testPositions.get(ch) || 0;
+            if (v < dedMin) dedMin = v;
+          }
+        }
+        const minC = dedMin !== Infinity ? dedMin : minNeighborPos(children, testPositions);
         topAlignPenalty += Math.abs((testPositions.get(n) || 0) - minC);
       });
     }

@@ -215,7 +215,7 @@ export async function renderLineageCore(
   reportProgress(90, "Отрисовка схемы…");
 
   // 3. Генерация HTML (Viewport + Content + Toolbar)
-  let html = `
+  const htmlParts = [`
     <div class="lineage-container">
         <div class="lineage-toolbar">
             <button class="ln-tool-btn" data-tool="zoom-out" title="Уменьшить">${ICONS.zoomOut}</button>
@@ -227,7 +227,7 @@ export async function renderLineageCore(
                 <div class="lineage-canvas" id="canvas-${unique_id}">
                     <svg class="lineage-svg ln-table-svg" id="svg-${unique_id}"></svg>
                     <div class="lineage-layout">
-    `;
+    `];
 
   const { nodeInDegree, nodeOutDegree } = calculateNodeDegrees(
     nodesArray,
@@ -236,19 +236,24 @@ export async function renderLineageCore(
     outEdgesMap,
   );
 
+  const _coreSchemas = ["ods", "dds", "dm"];
+  const _dbColorSchemas = ["core", "calc"];
+  const clockSvg = `<svg class="ln-clock-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.5"></circle><polyline points="8 4 8 8 10.5 9.5"></polyline></svg>`;
+
   for (let i = 0; i <= maxLayer; i++) {
     if (!layers[i]) continue;
-    html += `<div class="lineage-layer">`;
+    htmlParts.push(`<div class="lineage-layer">`);
     layers[i].forEach((n) => {
       const nodeIdSafe = sanitizeId(n);
       if (n.startsWith("vnode-")) {
-        html += `<div class="ln-node ln-virtual" id="lnode-${nodeIdSafe}-${unique_id}" style="width:0; padding:0; border:none; visibility:hidden; height:${VNODE_HEIGHT}px; margin: ${VNODE_MARGIN_TOP}px 0 ${VNODE_MARGIN_BOTTOM}px 0;"></div>`;
+        htmlParts.push(`<div class="ln-node ln-virtual" id="lnode-${nodeIdSafe}-${unique_id}" style="width:0; padding:0; border:none; visibility:hidden; height:${VNODE_HEIGHT}px; margin: ${VNODE_MARGIN_TOP}px 0 ${VNODE_MARGIN_BOTTOM}px 0;"></div>`);
       } else {
-        const db = n.split(".")[0]?.toLowerCase() || "default";
-        const schema = n.split(".")[1]?.toLowerCase() || "default";
-        const exists = getTableInfoStr(n) !== null;
-        const _coreSchemas = ["ods", "dds", "dm"];
-        const _dbColorSchemas = ["core", "calc"];
+        const parts = n.split(".");
+        const db = parts[0]?.toLowerCase() || "default";
+        const schema = parts[1]?.toLowerCase() || "default";
+        const shortName = parts[parts.length - 1];
+        const tableInfo = getTableInfoStr(n);
+        const exists = tableInfo !== null;
         let schemaClass;
         if (!exists) {
           schemaClass = "ln-default";
@@ -262,8 +267,6 @@ export async function renderLineageCore(
           schemaClass = `ln-system-${_h}`;
         }
         const isSelected = n === selectedNodeId ? "is-selected" : "";
-        const shortName = n.split(".").pop();
-        const tableInfo = getTableInfoStr(n);
         const isView = tableInfo && (tableInfo.type === "v" || tableInfo.type === "m");
         const viewIcon = isView
           ? `<svg class="ln-view-icon" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><path d="M1 8c0 0 3-4.5 7-4.5s7 4.5 7 4.5-3 4.5-7 4.5S1 8 1 8z" fill="#FEF08A" fill-opacity="0.4" stroke="#EAB308" stroke-width="1.2" stroke-linejoin="round"/><circle cx="8" cy="8" r="2.5" fill="#EAB308"/></svg>`
@@ -275,28 +278,27 @@ export async function renderLineageCore(
         const btnTitle = isOds ? "Отметить новые данные для пересборки" : "Начать пересборку с этой таблицы";
         const btnText = isOds ? "+ New Data" : "+ Rebuild";
         const rebuildBtn = `<button class="${btnClass}" type="button" title="${btnTitle}" onclick="event.stopPropagation(); window.toggleNewDataSource('${n}', '${unique_id}')"><span class="ln-nd-text">${btnText}</span></button>`;
-        
+
         const rawDate = tableInfo?.script_updated_at || "";
         const cardDate = formatCardDate(rawDate);
-        const clockSvg = `<svg class="ln-clock-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.5"></circle><polyline points="8 4 8 8 10.5 9.5"></polyline></svg>`;
         const dateHtml = `<span class="ln-node-time" title="${rawDate ? 'Обновлено: ' + rawDate : 'Дата обновления неизвестна'}">${clockSvg} ${cardDate}</span>`;
-        
+
         const nodeHeight = pv * 2 + 18;
-        html += `<div class="ln-node ${schemaClass} ${isSelected} ${odsClass}" id="lnode-${nodeIdSafe}-${unique_id}" data-node-id="${n}" style="height:${nodeHeight}px; min-height:${nodeHeight}px; max-height:${nodeHeight}px;" onclick="handleLineageClick(event, '${n}')" oncontextmenu="handleLineageContextMenu(event, '${n}', '${unique_id}')">${rebuildBtn}${viewIcon}<div class="ln-node-body"><span class="ln-node-name">${shortName}</span>${dateHtml}</div></div>`;
+        htmlParts.push(`<div class="ln-node ${schemaClass} ${isSelected} ${odsClass}" id="lnode-${nodeIdSafe}-${unique_id}" data-node-id="${n}" style="height:${nodeHeight}px; min-height:${nodeHeight}px; max-height:${nodeHeight}px;" onclick="handleLineageClick(event, '${n}')" oncontextmenu="handleLineageContextMenu(event, '${n}', '${unique_id}')">${rebuildBtn}${viewIcon}<div class="ln-node-body"><span class="ln-node-name">${shortName}</span>${dateHtml}</div></div>`);
       }
     });
-    html += `</div>`;
+    htmlParts.push(`</div>`);
   }
 
-  html += `
+  htmlParts.push(`
                     </div>
                 </div>
             </div>
         </div>
-    </div>`;
+    </div>`);
 
   reportProgress(95, "Отрисовка схемы…");
-  pane.innerHTML = html;
+  pane.innerHTML = htmlParts.join("");
   pane.dataset.rendered = "true";
 
   // 4. Инициализация Pan & Zoom
@@ -316,6 +318,18 @@ export async function renderLineageCore(
 
   initLineageDebug(unique_id);
 
+  const nodeElMap = new Map();
+  nodesSet.forEach((n) => {
+    const el = document.getElementById(`lnode-${sanitizeId(n)}-${unique_id}`);
+    if (el) nodeElMap.set(n, el);
+  });
+
+  const readAllRects = (target) => {
+    nodeElMap.forEach((el, n) => {
+      target[n] = getLocalRect(el, canvas);
+    });
+  };
+
   // Phase 2: Alignment, Collision Resolution & Isolated Pairs
   applyPhase2Layout(layers, maxLayer, unique_id, neighborsLeft, inEdgesMap, outEdgesMap);
 
@@ -323,10 +337,7 @@ export async function renderLineageCore(
   await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
   let rects = {};
-  nodesSet.forEach((n) => {
-    const el = document.getElementById(`lnode-${sanitizeId(n)}-${unique_id}`);
-    if (el) rects[n] = getLocalRect(el, canvas);
-  });
+  readAllRects(rects);
 
   // Rule 18: Прямое верхнее входящее ребро
   alignStraightTopIncomingEdges(layers, maxLayer, unique_id, inEdgesMap, outEdgesMap, canvas);
@@ -335,10 +346,7 @@ export async function renderLineageCore(
   await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
   // После сдвигов карточек перечитываем rects
-  nodesSet.forEach((n) => {
-    const el = document.getElementById(`lnode-${sanitizeId(n)}-${unique_id}`);
-    if (el) rects[n] = getLocalRect(el, canvas);
-  });
+  readAllRects(rects);
 
   // Построение портов
   let finalPorts = buildFinalPorts(nodesSet, outEdgesMap, inEdgesMap, rects);
@@ -360,10 +368,7 @@ export async function renderLineageCore(
   );
 
   // После расширения перечитываем rects (X-координаты изменились)
-  nodesSet.forEach((n) => {
-    const el = document.getElementById(`lnode-${sanitizeId(n)}-${unique_id}`);
-    if (el) rects[n] = getLocalRect(el, canvas);
-  });
+  readAllRects(rects);
 
   // Отрисовка SVG-рёбер
   renderEdges(canvas, svg, edges, rank, rects, finalPorts);

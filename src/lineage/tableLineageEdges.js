@@ -13,7 +13,13 @@ import { clearLineageHighlight, highlightLineageEdge } from "./tableLineageHighl
 export function buildFinalPorts(nodesSet, outEdgesMap, inEdgesMap, rects) {
   let finalPorts = new Map();
 
+  const resolvedUp = new Map();
+  const resolvedDown = new Map();
+
   const getRealEndpoint = (node, direction) => {
+    if (!node || !node.startsWith("vnode-")) return node;
+    const cache = direction === "up" ? resolvedUp : resolvedDown;
+    if (cache.has(node)) return cache.get(node);
     let cur = node;
     let safety = 0;
     while (cur && cur.startsWith("vnode-") && safety++ < 50) {
@@ -27,7 +33,9 @@ export function buildFinalPorts(nodesSet, outEdgesMap, inEdgesMap, rects) {
         cur = e.target;
       }
     }
-    return cur || node;
+    const res = cur || node;
+    cache.set(node, res);
+    return res;
   };
 
   const getCenterY = (n) =>
@@ -61,22 +69,41 @@ export function buildFinalPorts(nodesSet, outEdgesMap, inEdgesMap, rects) {
         });
         return;
       }
-      const sorted = [...group].sort((a, b) => {
-        const diff = getEffectiveY(a, isOut) - getEffectiveY(b, isOut);
+      if (group.length <= 1) {
+        if (group.length === 1) {
+          const e = group[0];
+          if (!finalPorts.has(e)) finalPorts.set(e, {});
+          const p = { idx: 0, count: 1 };
+          if (isOut) finalPorts.get(e).out = p;
+          else finalPorts.get(e).in = p;
+        }
+        return;
+      }
+      const items = new Array(group.length);
+      for (let k = 0; k < group.length; k++) {
+        const e = group[k];
+        items[k] = {
+          edge: e,
+          effY: getEffectiveY(e, isOut),
+          localY: getCenterY(isOut ? e.target : e.source),
+        };
+      }
+      items.sort((a, b) => {
+        const diff = a.effY - b.effY;
         if (Math.abs(diff) > 0.1) return diff;
-        const localA = getCenterY(isOut ? a.target : a.source);
-        const localB = getCenterY(isOut ? b.target : b.source);
-        if (Math.abs(localA - localB) > 0.1) return localA - localB;
-        const keyA = `${a.source}->${a.target}`;
-        const keyB = `${b.source}->${b.target}`;
+        const localDiff = a.localY - b.localY;
+        if (Math.abs(localDiff) > 0.1) return localDiff;
+        const keyA = `${a.edge.source}->${a.edge.target}`;
+        const keyB = `${b.edge.source}->${b.edge.target}`;
         return keyA.localeCompare(keyB);
       });
-      sorted.forEach((e, i) => {
+      for (let i = 0; i < items.length; i++) {
+        const e = items[i].edge;
         if (!finalPorts.has(e)) finalPorts.set(e, {});
-        const p = { idx: i, count: sorted.length };
+        const p = { idx: i, count: items.length };
         if (isOut) finalPorts.get(e).out = p;
         else finalPorts.get(e).in = p;
-      });
+      }
     };
     process(outEdgesMap.get(node) || [], true);
     process(inEdgesMap.get(node) || [], false);
@@ -109,28 +136,40 @@ export function findFreeTransitY(
   rank,
   layers,
   rects,
-  allocatedYByLayer = {}
+  allocatedYByLayer = {},
+  layerIntervals = null
 ) {
   const rS = rank[sourceId];
   const rT = rank[targetId];
   const banned = [];
 
   for (let r = rS + 1; r < rT; r++) {
-    const colNodes = layers[r];
-    if (!colNodes) continue;
-    for (const n of colNodes) {
-      if (n.startsWith("vnode-")) continue;
-      const R = rects[n];
-      if (!R) continue;
-      banned.push([R.top, R.bottom]);
+    if (layerIntervals && layerIntervals[r]) {
+      const ivs = layerIntervals[r];
+      for (let k = 0; k < ivs.length; k++) banned.push(ivs[k]);
+    } else {
+      const colNodes = layers[r];
+      if (!colNodes) continue;
+      for (let k = 0; k < colNodes.length; k++) {
+        const n = colNodes[k];
+        if (n.startsWith("vnode-")) continue;
+        const R = rects[n];
+        if (!R) continue;
+        banned.push([R.top, R.bottom]);
+      }
     }
   }
 
   const isFree = (y) => {
-    if (banned.some(([a, b]) => y > a && y < b)) return false;
+    for (let k = 0; k < banned.length; k++) {
+      if (y > banned[k][0] && y < banned[k][1]) return false;
+    }
     for (let r = rS; r < rT; r++) {
-      const allocs = allocatedYByLayer[r] || [];
-      if (allocs.some((ay) => Math.abs(ay - y) < TRANSIT_CLEARANCE)) return false;
+      const allocs = allocatedYByLayer[r];
+      if (!allocs) continue;
+      for (let k = 0; k < allocs.length; k++) {
+        if (Math.abs(allocs[k] - y) < TRANSIT_CLEARANCE) return false;
+      }
     }
     return true;
   };
@@ -144,26 +183,30 @@ export function findFreeTransitY(
   // 3. Иначе ищем ближайшую свободную полосу
   let best = firstY;
   let bestDist = Infinity;
+  const seenProbes = new Set();
   const probe = (y) => {
-    if (!isFree(y)) return;
+    if (seenProbes.has(y)) return;
+    seenProbes.add(y);
     const d = Math.abs(y - firstY);
-    if (d < bestDist) {
-      bestDist = d;
-      best = y;
-    }
+    if (d >= bestDist) return;
+    if (!isFree(y)) return;
+    bestDist = d;
+    best = y;
   };
 
-  banned.forEach(([a, b]) => {
-    probe(a - TRANSIT_CLEARANCE);
-    probe(b + TRANSIT_CLEARANCE);
-  });
+  for (let k = 0; k < banned.length; k++) {
+    probe(banned[k][0] - TRANSIT_CLEARANCE);
+    probe(banned[k][1] + TRANSIT_CLEARANCE);
+  }
 
   for (let r = rS; r < rT; r++) {
-    const allocs = allocatedYByLayer[r] || [];
-    allocs.forEach((ay) => {
+    const allocs = allocatedYByLayer[r];
+    if (!allocs) continue;
+    for (let k = 0; k < allocs.length; k++) {
+      const ay = allocs[k];
       probe(ay - TRANSIT_CLEARANCE);
       probe(ay + TRANSIT_CLEARANCE);
-    });
+    }
   }
 
   return bestDist === Infinity ? firstY : best;
@@ -174,6 +217,19 @@ export function findFreeTransitY(
  */
 export function applyStraightTransitChains(edges, outEdgesMap, finalPorts, rects, rank, layers) {
   const allocatedYByLayer = {};
+  const layerIntervals = {};
+  for (const rKey in layers) {
+    const colNodes = layers[rKey];
+    if (!colNodes) continue;
+    const ivs = [];
+    for (let k = 0; k < colNodes.length; k++) {
+      const n = colNodes[k];
+      if (n.startsWith("vnode-")) continue;
+      const R = rects[n];
+      if (R) ivs.push([R.top, R.bottom]);
+    }
+    layerIntervals[rKey] = ivs;
+  }
 
   edges.forEach((startEdge) => {
     if (startEdge.source.startsWith("vnode-")) return;
@@ -209,7 +265,8 @@ export function applyStraightTransitChains(edges, outEdgesMap, finalPorts, rects
       rank,
       layers,
       rects,
-      allocatedYByLayer
+      allocatedYByLayer,
+      layerIntervals
     );
 
     const rS = rank[firstEdge.source];
@@ -238,36 +295,55 @@ export function applyStraightTransitChains(edges, outEdgesMap, finalPorts, rects
 /**
  * Отрисовка горизонтальной линии с "прыжками" (дугами) над вертикальными линиями
  */
-export function drawHorizontalSegment(x1, x2, y, currentEdge, vSegments) {
+export function drawHorizontalSegment(x1, x2, y, currentEdge, vSegments, isSortedByX = false) {
   if (Math.abs(x1 - x2) < 1) return "";
   const dir = x1 < x2 ? 1 : -1;
   const R = 5; // Радиус дуги (прыжка)
   const minStraight = 5; // Минимальная длина прямого участка перед дугой
+  const pad = R + minStraight;
+  const minBound = (dir === 1 ? x1 : x2) + pad;
+  const maxBound = (dir === 1 ? x2 : x1) - pad;
+  if (minBound >= maxBound) {
+    return ` L ${x2} ${y}`;
+  }
 
   let intersections = [];
-  vSegments.forEach((v) => {
-    if (v.edge === currentEdge) return;
-
-    // Проверяем, пересекает ли горизонтальная линия вертикальную
-    // Добавляем minStraight, чтобы дуга не рисовалась вплотную к узлам (убираем "зазоры")
-    const isBetweenX =
-      dir === 1
-        ? v.x > x1 + R + minStraight && v.x < x2 - R - minStraight
-        : v.x < x1 - R - minStraight && v.x > x2 + R + minStraight;
-
-    const isCrossingY = y > v.yMin + 5 && y < v.yMax - 5;
-
-    if (isBetweenX && isCrossingY) {
-      intersections.push(v.x);
+  if (isSortedByX) {
+    // Бинарный поиск первого вертикального сегмента с v.x > minBound
+    let lo = 0;
+    let hi = vSegments.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (vSegments[mid].x <= minBound) lo = mid + 1;
+      else hi = mid;
     }
-  });
+    for (let idx = lo; idx < vSegments.length; idx++) {
+      const v = vSegments[idx];
+      if (v.x >= maxBound) break;
+      if (v.edge === currentEdge) continue;
+      if (y > v.yMin + 5 && y < v.yMax - 5) {
+        intersections.push(v.x);
+      }
+    }
+    if (dir === -1 && intersections.length > 1) {
+      intersections.reverse();
+    }
+  } else {
+    for (let idx = 0; idx < vSegments.length; idx++) {
+      const v = vSegments[idx];
+      if (v.edge === currentEdge) continue;
+      if (v.x > minBound && v.x < maxBound && y > v.yMin + 5 && y < v.yMax - 5) {
+        intersections.push(v.x);
+      }
+    }
+    if (intersections.length > 1) {
+      intersections.sort((a, b) => (a - b) * dir);
+    }
+  }
 
   if (intersections.length === 0) {
     return ` L ${x2} ${y}`;
   }
-
-  // Сортируем точки пересечения по направлению движения
-  intersections.sort((a, b) => (a - b) * dir);
 
   // Удаляем пересечения, которые слишком близко друг к другу (чтобы дуги не накладывались)
   let filteredIntersections = [];
@@ -285,12 +361,11 @@ export function drawHorizontalSegment(x1, x2, y, currentEdge, vSegments) {
   }
 
   let pathStr = "";
-  filteredIntersections.forEach((ix) => {
-    pathStr += ` L ${ix - R * dir} ${y}`;
-    // Рисуем дугу (прыжок вниз, sweep-flag зависит от направления)
-    const sweep = dir === 1 ? 1 : 0;
-    pathStr += ` A ${R} ${R} 0 0 ${sweep} ${ix + R * dir} ${y}`;
-  });
+  const sweep = dir === 1 ? 1 : 0;
+  for (let i = 0; i < filteredIntersections.length; i++) {
+    const ix = filteredIntersections[i];
+    pathStr += ` L ${ix - R * dir} ${y} A ${R} ${R} 0 0 ${sweep} ${ix + R * dir} ${y}`;
+  }
 
   pathStr += ` L ${x2} ${y}`;
   return pathStr;
@@ -307,26 +382,29 @@ export function renderEdges(canvas, svg, edges, rank, rects, finalPorts) {
     edgesByGap[gk].push(e);
   });
 
-  let svgContent = "";
-  for (const [gk, gapEdges] of Object.entries(edgesByGap)) {
+  const svgParts = [];
+  for (const [, gapEdges] of Object.entries(edgesByGap)) {
     let maxR = -Infinity,
       minL = Infinity;
-    gapEdges.forEach((e) => {
+    for (let i = 0; i < gapEdges.length; i++) {
+      const e = gapEdges[i];
       maxR = Math.max(maxR, rects[e.source].right);
       minL = Math.min(minL, rects[e.target].left);
-    });
-    const midX = (maxR + minL) / 2;
-
-    gapEdges.forEach((e) => {
       const p = finalPorts.get(e);
       const sIsVirtual = e.source.startsWith("vnode-");
       const tIsVirtual = e.target.startsWith("vnode-");
       const y1 = getEdgeSY(e, rects[e.source], p.out, sIsVirtual);
       const y2 = getEdgeEY(e, rects[e.target], p.in, tIsVirtual);
-      e._y1 = Math.min(y1, y2) - 1;
-      e._y2 = Math.max(y1, y2) + 1;
-      e._isHorizontal = Math.abs(y1 - y2) < 2;
-    });
+      e._sY = y1;
+      e._eY = y2;
+      e._yMin = Math.min(y1, y2);
+      e._yMax = Math.max(y1, y2);
+      e._nonHoriz = Math.abs(y1 - y2) >= 2;
+      e._y1 = e._yMin - 1;
+      e._y2 = e._yMax + 1;
+      e._isHorizontal = !e._nonHoriz;
+    }
+    const midX = (maxR + minL) / 2;
 
     // Rule 11: Vertical Separation
     const verticalEdges = gapEdges.filter((e) => !e._isHorizontal);
@@ -335,91 +413,95 @@ export function renderEdges(canvas, svg, edges, rank, rects, finalPorts) {
       return b._y2 - a._y2;
     });
 
-    let tracks = [];
-    let edgeTracks = new Map();
-
-    verticalEdges.forEach((e) => {
-      const assignedTrack = tracks.length;
-      tracks.push(e._y2);
-      edgeTracks.set(e, assignedTrack);
-    });
-
-    const K = tracks.length;
+    const K = verticalEdges.length;
+    const edgeTracks = new Map();
+    for (let i = 0; i < K; i++) {
+      edgeTracks.set(verticalEdges[i], i);
+    }
 
     // Non-crossing fan-in (Rule 12)
     const targetGroups = new Map();
-    verticalEdges.forEach((e) => {
-      const tgt = e.target;
-      if (!targetGroups.has(tgt)) targetGroups.set(tgt, []);
-      targetGroups.get(tgt).push(e);
-    });
+    for (let i = 0; i < K; i++) {
+      const e = verticalEdges[i];
+      let grp = targetGroups.get(e.target);
+      if (!grp) {
+        grp = [];
+        targetGroups.set(e.target, grp);
+      }
+      grp.push(e);
+    }
     targetGroups.forEach((group) => {
       if (group.length < 2) return;
 
-      const getEY = (e) => getEdgeEY(e, rects[e.target], finalPorts.get(e).in, e.target.startsWith("vnode-"));
-      const getSY = (e) => getEdgeSY(e, rects[e.source], finalPorts.get(e).out, e.source.startsWith("vnode-"));
+      const goingUp = [];
+      const goingDown = [];
+      const allTracks = new Array(group.length);
+      for (let i = 0; i < group.length; i++) {
+        const e = group[i];
+        allTracks[i] = edgeTracks.get(e);
+        if (e._sY > e._eY) goingUp.push(e);
+        else if (e._sY < e._eY) goingDown.push(e);
+      }
 
-      const goingUp   = group.filter(e => getSY(e) > getEY(e));
-      const goingDown = group.filter(e => getSY(e) < getEY(e));
-
-      const allTracks = group.map(e => edgeTracks.get(e)).sort((a, b) => a - b);
+      allTracks.sort((a, b) => a - b);
       const nUp = goingUp.length;
-      const tracksForUp   = allTracks.slice(0, nUp);
+      const tracksForUp = allTracks.slice(0, nUp);
       const tracksForDown = allTracks.slice(nUp);
 
       if (goingDown.length >= 1) {
-        goingDown.sort((a, b) => getEY(a) - getEY(b));
-        const sorted = [...tracksForDown].sort((a, b) => a - b);
-        goingDown.forEach((e, i) => edgeTracks.set(e, sorted[i]));
+        goingDown.sort((a, b) => a._eY - b._eY);
+        for (let i = 0; i < goingDown.length; i++) {
+          edgeTracks.set(goingDown[i], tracksForDown[i]);
+        }
       }
 
       if (goingUp.length >= 1) {
-        goingUp.sort((a, b) => getEY(b) - getEY(a));
-        const sorted = [...tracksForUp].sort((a, b) => a - b);
-        goingUp.forEach((e, i) => edgeTracks.set(e, sorted[i]));
+        goingUp.sort((a, b) => b._eY - a._eY);
+        for (let i = 0; i < goingUp.length; i++) {
+          edgeTracks.set(goingUp[i], tracksForUp[i]);
+        }
       }
     });
 
     // Non-crossing fan-out (Rule 12b)
     const sourceGroups = new Map();
-    verticalEdges.forEach((e) => {
-      if (!sourceGroups.has(e.source)) sourceGroups.set(e.source, []);
-      sourceGroups.get(e.source).push(e);
-    });
-    const getFOSY = (e) =>
-      getEdgeSY(e, rects[e.source], finalPorts.get(e).out, e.source.startsWith("vnode-"));
-    const getFOEY = (e) =>
-      getEdgeEY(e, rects[e.target], finalPorts.get(e).in, e.target.startsWith("vnode-"));
+    for (let i = 0; i < K; i++) {
+      const e = verticalEdges[i];
+      let grp = sourceGroups.get(e.source);
+      if (!grp) {
+        grp = [];
+        sourceGroups.set(e.source, grp);
+      }
+      grp.push(e);
+    }
     const fosCross = (a, b) => {
       const aRight = edgeTracks.get(a) < edgeTracks.get(b);
       const left = aRight ? b : a;
       const right = aRight ? a : b;
-      const lEY = getFOEY(left);
-      const rSY = getFOSY(right);
-      const lYmin = Math.min(getFOSY(left), lEY);
-      const lYmax = Math.max(getFOSY(left), lEY);
-      if (Math.abs(getFOSY(right) - getFOEY(right)) < 2) return false;
-      const rYmin = Math.min(rSY, getFOEY(right));
-      const rYmax = Math.max(rSY, getFOEY(right));
-      const tailCross = lEY > rYmin + 5 && lEY < rYmax - 5;
-      const headCross = Math.abs(getFOSY(left) - lEY) >= 2
-        && rSY > lYmin + 5 && rSY < lYmax - 5;
+      const lEY = left._eY;
+      const rSY = right._sY;
+      if (!right._nonHoriz) return false;
+      const tailCross = lEY > right._yMin + 5 && lEY < right._yMax - 5;
+      const headCross = left._nonHoriz && rSY > left._yMin + 5 && rSY < left._yMax - 5;
       return tailCross || headCross;
     };
     sourceGroups.forEach((group) => {
-      if (group.length < 2) return;
-      for (let pass = 0; pass < group.length; pass++) {
+      const glen = group.length;
+      if (glen < 2) return;
+      for (let pass = 0; pass < glen; pass++) {
         let swapped = false;
-        for (let i = 0; i < group.length; i++) {
-          for (let j = i + 1; j < group.length; j++) {
-            if (!fosCross(group[i], group[j])) continue;
-            const ta = edgeTracks.get(group[i]);
-            const tb = edgeTracks.get(group[j]);
-            edgeTracks.set(group[i], tb);
-            edgeTracks.set(group[j], ta);
-            if (fosCross(group[i], group[j])) {
-              edgeTracks.set(group[i], ta);
-              edgeTracks.set(group[j], tb);
+        for (let i = 0; i < glen; i++) {
+          const ei = group[i];
+          for (let j = i + 1; j < glen; j++) {
+            const ej = group[j];
+            if (!fosCross(ei, ej)) continue;
+            const ta = edgeTracks.get(ei);
+            const tb = edgeTracks.get(ej);
+            edgeTracks.set(ei, tb);
+            edgeTracks.set(ej, ta);
+            if (fosCross(ei, ej)) {
+              edgeTracks.set(ei, ta);
+              edgeTracks.set(ej, tb);
             } else {
               swapped = true;
             }
@@ -429,104 +511,134 @@ export function renderEdges(canvas, svg, edges, rank, rects, finalPorts) {
       }
     });
 
-    // Adjacent track crossing reduction (Шлейфовая оптимизация параллельных связей)
+    // Вариант А: Оптимизация пересечений треков (все пары через предрасчёт матрицы и инкрементальную дельту)
     if (K > 1) {
-      const getSY = (e) =>
-        getEdgeSY(e, rects[e.source], finalPorts.get(e).out, e.source.startsWith("vnode-"));
-      const getEY = (e) =>
-        getEdgeEY(e, rects[e.target], finalPorts.get(e).in, e.target.startsWith("vnode-"));
+      const sYArr = new Float64Array(K);
+      const yMinArr = new Float64Array(K);
+      const yMaxArr = new Float64Array(K);
+      const eYArr = new Float64Array(K);
+      const nonHorizArr = new Uint8Array(K);
+      const tracks = new Int32Array(K);
+      const trackToEdge = new Int32Array(K);
 
-      const countPairCrossings = (eLeft, eRight) => {
-        const lSY = getSY(eLeft), lEY = getEY(eLeft);
-        const rSY = getSY(eRight), rEY = getEY(eRight);
-        const lYmin = Math.min(lSY, lEY), lYmax = Math.max(lSY, lEY);
-        const rYmin = Math.min(rSY, rEY), rYmax = Math.max(rSY, rEY);
-        let c = 0;
-        if (Math.abs(rSY - rEY) >= 2 && lEY > rYmin + 5 && lEY < rYmax - 5) c++;
-        if (Math.abs(lSY - lEY) >= 2 && rSY > lYmin + 5 && rSY < lYmax - 5) c++;
-        return c;
-      };
+      for (let u = 0; u < K; u++) {
+        const e = verticalEdges[u];
+        sYArr[u] = e._sY;
+        eYArr[u] = e._eY;
+        yMinArr[u] = e._yMin;
+        yMaxArr[u] = e._yMax;
+        nonHorizArr[u] = e._nonHoriz ? 1 : 0;
+        const t = edgeTracks.get(e);
+        tracks[u] = t;
+        trackToEdge[t] = u;
+      }
 
-      const totalCrossings = () => {
-        let total = 0;
-        for (let i = 0; i < verticalEdges.length; i++) {
-          for (let j = i + 1; j < verticalEdges.length; j++) {
-            const eA = verticalEdges[i];
-            const eB = verticalEdges[j];
-            const tA = edgeTracks.get(eA);
-            const tB = edgeTracks.get(eB);
-            if (tA === tB) continue;
-            const [eRight, eLeft] = tA < tB ? [eA, eB] : [eB, eA];
-            total += countPairCrossings(eLeft, eRight);
-          }
+      // cross[u * K + v] = countPairCrossings(verticalEdges[u] as eLeft, verticalEdges[v] as eRight)
+      const cross = new Uint8Array(K * K);
+      for (let u = 0; u < K; u++) {
+        const lEY = eYArr[u];
+        const lYmin = yMinArr[u];
+        const lYmax = yMaxArr[u];
+        const lNonH = nonHorizArr[u];
+        const uOff = u * K;
+        for (let v = 0; v < K; v++) {
+          if (u === v) continue;
+          let c = 0;
+          if (nonHorizArr[v] && lEY > yMinArr[v] + 5 && lEY < yMaxArr[v] - 5) c++;
+          if (lNonH && sYArr[v] > lYmin + 5 && sYArr[v] < lYmax - 5) c++;
+          cross[uOff + v] = c;
         }
-        return total;
-      };
+      }
+
+      const diff = new Int8Array(K * K);
+      for (let u = 0; u < K; u++) {
+        const uOff = u * K;
+        for (let v = 0; v < K; v++) {
+          diff[uOff + v] = cross[uOff + v] - cross[v * K + u];
+        }
+      }
 
       for (let pass = 0; pass < K * 2; pass++) {
         let swappedInPass = false;
-        for (let i = 0; i < verticalEdges.length; i++) {
-          for (let j = i + 1; j < verticalEdges.length; j++) {
-            const eA = verticalEdges[i];
-            const eB = verticalEdges[j];
-            const tA = edgeTracks.get(eA);
-            const tB = edgeTracks.get(eB);
+        for (let i = 0; i < K; i++) {
+          for (let j = i + 1; j < K; j++) {
+            const tA = tracks[i];
+            const tB = tracks[j];
             if (tA === tB) continue;
-
-            const cBefore = totalCrossings();
-            edgeTracks.set(eA, tB);
-            edgeTracks.set(eB, tA);
-            const cAfter = totalCrossings();
-
-            if (cAfter < cBefore) {
+            const tLo = tA < tB ? tA : tB;
+            const tHi = tA < tB ? tB : tA;
+            const u = trackToEdge[tLo];
+            const v = trackToEdge[tHi];
+            const uOff = u * K;
+            const vOff = v * K;
+            let delta = diff[uOff + v];
+            for (let t = tLo + 1; t < tHi; t++) {
+              const w = trackToEdge[t];
+              delta += diff[uOff + w] - diff[vOff + w];
+            }
+            if (delta < 0) {
+              tracks[u] = tHi;
+              tracks[v] = tLo;
+              trackToEdge[tLo] = v;
+              trackToEdge[tHi] = u;
               swappedInPass = true;
-            } else {
-              edgeTracks.set(eA, tA);
-              edgeTracks.set(eB, tB);
             }
           }
         }
         if (!swappedInPass) break;
       }
+
+      for (let u = 0; u < K; u++) {
+        edgeTracks.set(verticalEdges[u], tracks[u]);
+      }
     }
 
     // Rule 11b: Guaranteed Horizontal Clearance (No overlap between opposing source and target segments)
-    for (let pass = 0; pass < verticalEdges.length; pass++) {
-      let swapped = false;
-      for (let i = 0; i < verticalEdges.length; i++) {
-        for (let j = i + 1; j < verticalEdges.length; j++) {
-          const e1 = verticalEdges[i];
+    if (K > 1) {
+      const conflicts11b = [];
+      for (let i = 0; i < K; i++) {
+        const e1 = verticalEdges[i];
+        const sY1 = e1._sY;
+        const eY1 = e1._eY;
+        for (let j = i + 1; j < K; j++) {
           const e2 = verticalEdges[j];
-          const sY1 = getEdgeSY(e1, rects[e1.source], finalPorts.get(e1).out, e1.source.startsWith("vnode-"));
-          const eY1 = getEdgeEY(e1, rects[e1.target], finalPorts.get(e1).in, e1.target.startsWith("vnode-"));
-          const sY2 = getEdgeSY(e2, rects[e2.source], finalPorts.get(e2).out, e2.source.startsWith("vnode-"));
-          const eY2 = getEdgeEY(e2, rects[e2.target], finalPorts.get(e2).in, e2.target.startsWith("vnode-"));
-
-          // Case 1: e1 is source segment at sY1, e2 is target segment at eY2
-          if (Math.abs(sY1 - eY2) < 8) {
-            const t1 = edgeTracks.get(e1);
-            const t2 = edgeTracks.get(e2);
-            // Source segment e1 must turn before target segment e2: cX(e1) < cX(e2) => t1 > t2
-            if (t1 < t2) {
-              edgeTracks.set(e1, t2);
-              edgeTracks.set(e2, t1);
-              swapped = true;
-            }
-          }
-          // Case 2: e2 is source segment at sY2, e1 is target segment at eY1
-          if (Math.abs(sY2 - eY1) < 8) {
-            const t1 = edgeTracks.get(e1);
-            const t2 = edgeTracks.get(e2);
-            // Source segment e2 must turn before target segment e1: cX(e2) < cX(e1) => t2 > t1
-            if (t2 < t1) {
-              edgeTracks.set(e1, t2);
-              edgeTracks.set(e2, t1);
-              swapped = true;
-            }
+          const c1 = Math.abs(sY1 - e2._eY) < 8;
+          const c2 = Math.abs(e2._sY - eY1) < 8;
+          if (c1 || c2) {
+            conflicts11b.push([e1, e2, c1, c2]);
           }
         }
       }
-      if (!swapped) break;
+
+      if (conflicts11b.length > 0) {
+        for (let pass = 0; pass < K; pass++) {
+          let swapped = false;
+          for (let k = 0; k < conflicts11b.length; k++) {
+            const [e1, e2, c1, c2] = conflicts11b[k];
+            if (c1) {
+              const t1 = edgeTracks.get(e1);
+              const t2 = edgeTracks.get(e2);
+              // Source segment e1 must turn before target segment e2: cX(e1) < cX(e2) => t1 > t2
+              if (t1 < t2) {
+                edgeTracks.set(e1, t2);
+                edgeTracks.set(e2, t1);
+                swapped = true;
+              }
+            }
+            if (c2) {
+              const t1 = edgeTracks.get(e1);
+              const t2 = edgeTracks.get(e2);
+              // Source segment e2 must turn before target segment e1: cX(e2) < cX(e1) => t2 > t1
+              if (t2 < t1) {
+                edgeTracks.set(e1, t2);
+                edgeTracks.set(e2, t1);
+                swapped = true;
+              }
+            }
+          }
+          if (!swapped) break;
+        }
+      }
     }
 
     const safeZone = Math.max(0, (minL - maxR) / 2 - 10);
@@ -534,46 +646,40 @@ export function renderEdges(canvas, svg, edges, rank, rects, finalPorts) {
       ? Math.min(CHANNEL_SPACING, (safeZone * 2) / (K - 1))
       : CHANNEL_SPACING;
 
-    verticalEdges.forEach((e) => {
+    for (let i = 0; i < K; i++) {
+      const e = verticalEdges[i];
       const t = edgeTracks.get(e);
       const off = ((K - 1) * actualSpacing) / 2 - t * actualSpacing;
       e._cX = midX + off;
-    });
+    }
 
-    gapEdges
-      .filter((e) => e._isHorizontal)
-      .forEach((e) => {
-        e._cX = midX;
-      });
-
-    gapEdges.forEach((e) => {
-      const p = finalPorts.get(e);
-      const sR = rects[e.source],
-        tR = rects[e.target];
-      let sY = getEdgeSY(e, sR, p.out, e.source.startsWith("vnode-"));
-      let eY = getEdgeEY(e, tR, p.in, e.target.startsWith("vnode-"));
-
+    // Собираем все вертикальные сегменты в текущем зазоре для поиска пересечений
+    const vSegments = [];
+    for (let i = 0; i < gapEdges.length; i++) {
+      const e = gapEdges[i];
+      if (e._isHorizontal) e._cX = midX;
+      const sR = rects[e.source];
+      const tR = rects[e.target];
+      const sY = e._sY;
+      const eY = e._eY;
       e._finalSY = sY;
       e._finalEY = eY;
       e._sX = sR.right;
       e._eX = tR.left;
       e._isHorizontalFinal = Math.abs(sY - eY) < 2;
-    });
-
-    // Собираем все вертикальные сегменты в текущем зазоре для поиска пересечений
-    const vSegments = [];
-    gapEdges.forEach((e) => {
       if (!e._isHorizontalFinal) {
         vSegments.push({
           x: e._cX || (e._sX + e._eX) / 2,
-          yMin: Math.min(e._finalSY, e._finalEY),
-          yMax: Math.max(e._finalSY, e._finalEY),
+          yMin: Math.min(sY, eY),
+          yMax: Math.max(sY, eY),
           edge: e,
         });
       }
-    });
+    }
+    vSegments.sort((a, b) => a.x - b.x);
 
-    gapEdges.forEach((e) => {
+    for (let i = 0; i < gapEdges.length; i++) {
+      const e = gapEdges[i];
       const sX = e._sX;
       const eX = e._eX;
       const sY = e._finalSY;
@@ -582,23 +688,25 @@ export function renderEdges(canvas, svg, edges, rank, rects, finalPorts) {
 
       let path = `M ${sX} ${sY}`;
       if (isHorizontal) {
-        path += drawHorizontalSegment(sX, eX, sY, e, vSegments);
+        path += drawHorizontalSegment(sX, eX, sY, e, vSegments, true);
         if (Math.abs(sY - eY) > 0.1) {
           path += ` L ${eX} ${eY}`;
         }
       } else {
         const breakX = e._cX || (sX + eX) / 2;
-        path += drawHorizontalSegment(sX, breakX, sY, e, vSegments);
+        path += drawHorizontalSegment(sX, breakX, sY, e, vSegments, true);
         path += ` L ${breakX} ${eY}`;
-        path += drawHorizontalSegment(breakX, eX, eY, e, vSegments);
+        path += drawHorizontalSegment(breakX, eX, eY, e, vSegments, true);
       }
 
       // Невидимая широкая зона клика + видимая линия ребра
-      svgContent += `<path class="ln-edge-hit" d="${path}" fill="none" stroke="transparent" stroke-width="${EDGE_HIT_WIDTH}" stroke-linecap="round" stroke-linejoin="round" data-source="${e.source}" data-target="${e.target}"/>`;
-      svgContent += `<path class="ln-edge-line" d="${path}" fill="none" stroke="#94A3B8" stroke-width="2" data-source="${e.source}" data-target="${e.target}"/>`;
-    });
+      svgParts.push(
+        `<path class="ln-edge-hit" d="${path}" fill="none" stroke="transparent" stroke-width="${EDGE_HIT_WIDTH}" stroke-linecap="round" stroke-linejoin="round" data-source="${e.source}" data-target="${e.target}"/>`,
+        `<path class="ln-edge-line" d="${path}" fill="none" stroke="#94A3B8" stroke-width="2" data-source="${e.source}" data-target="${e.target}"/>`,
+      );
+    }
   }
-  svg.innerHTML = svgContent;
+  svg.innerHTML = svgParts.join("");
 
   svg.addEventListener("click", (e) => {
     const pathEl = e.target.closest("path");
