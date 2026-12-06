@@ -5,6 +5,8 @@
 */
 
 import "./setup.js";
+import fs from "fs";
+import path from "path";
 import {
   extractSqlTokenAtCursor,
   filterColumnSuggestions,
@@ -648,6 +650,15 @@ function runTest() {
     clearBuilderTables();
     toggleTemplateBuilder(false);
     delete window.catalogData;
+
+    // 10. Проверка CSS-правил прокрутки списка таблиц в выборе полей (#tb-tl-attr-tables)
+    const cssText = fs.readFileSync(path.resolve("static/style.css"), "utf8");
+    const attrTablesMatch = cssText.match(/\.tb-tl-attr-tables\s*\{([^}]*)\}/);
+    const attrBlockMatch = cssText.match(/\.tb-tl-tbl-block\s*\{([^}]*)\}/);
+    assert(attrTablesMatch && /overflow-y\s*:\s*auto/.test(attrTablesMatch[1]),
+      "Контейнер .tb-tl-attr-tables должен иметь overflow-y: auto");
+    assert(attrBlockMatch && /flex-shrink\s*:\s*0/.test(attrBlockMatch[1]),
+      "Блок таблицы .tb-tl-tbl-block должен иметь flex-shrink: 0, чтобы flex-колонка не сжимала строки чипов вместо прокрутки");
   } finally {
     document.body = origBody;
     document.createElement = origDocCreate;
@@ -662,6 +673,7 @@ function runTest() {
   console.log("✓ Состояние и действия SCD2-фильтров (is_active = true, дата факта DDS, report_date DM) работают корректно");
   console.log("✓ Кнопка на странице таблицы (слева от поиска колонок: старт генератора / добавление к последней таблице) работает корректно");
   console.log("✓ Левый клик по таблице в сайдбаре сворачивает шторку конструктора с сохранением черновика");
+  console.log("✓ CSS-правила прокрутки списка таблиц в выборе полей (.tb-tl-attr-tables / .tb-tl-tbl-block) корректны");
   console.log("✓ ВСЕ ПРОВЕРКИ АВТОДОПОЛНЕНИЯ И ВЫБОРА ПОЛЕЙ ПРОЙДЕНЫ");
   console.log("======================================================");
 }

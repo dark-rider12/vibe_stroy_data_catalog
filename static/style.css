@@ -7377,15 +7377,36 @@ body.sidebar-collapsed .tb-drawer-header {
 }
 
 .tb-tl-attr-tables {
-    max-height: 290px;
+    max-height: clamp(260px, 42vh, 400px);
     overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 8px;
-    padding-right: 2px;
+    padding-right: 4px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--grid-line) var(--bg-main);
+}
+
+.tb-tl-attr-tables::-webkit-scrollbar {
+    width: 8px;
+}
+
+.tb-tl-attr-tables::-webkit-scrollbar-track {
+    background: var(--bg-main);
+    border-radius: 4px;
+}
+
+.tb-tl-attr-tables::-webkit-scrollbar-thumb {
+    background: var(--grid-line);
+    border-radius: 4px;
+}
+
+.tb-tl-attr-tables::-webkit-scrollbar-thumb:hover {
+    background: var(--text-gray);
 }
 
 .tb-tl-tbl-block {
+    flex-shrink: 0;
     border: 1px solid var(--border);
     border-radius: 6px;
     background: var(--bg-main);
