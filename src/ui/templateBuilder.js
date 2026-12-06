@@ -15,6 +15,7 @@ import {
   getTableColumnObjects,
   extractTimelineMasterKeyCols,
   resolveTimelineActiveTableKeys,
+  getScdFilterCapabilities,
   TECHNICAL_COLUMN_NAMES
 } from "../utils/sqlJoinInference.js";
 import { copyText } from "../utils/helpers.js";
@@ -39,6 +40,9 @@ export const templateBuilderState = {
   timelineSelectedColumns: {}, // Map<tableKey, Array<string>> - выбранные поля для нарезки
   timelineColumnFilter: "", // Строка быстрого поиска полей в Timeline Slicing
   timelineCollapsedTables: {}, // Map<tableKey, boolean> - свернутые секции таблиц в селекторе полей
+  filterIsActiveOnly: false, // Добавлять is_active = true для таблиц-измерений DDS (SCD2)
+  factDateSliceColumns: {}, // Map<fromTableKey, columnName> - выбранное поле даты факта DDS для BETWEEN
+  enableDmReportDateSlice: false, // Добавлять report_date BETWEEN dwh_start_date AND dwh_end_date для витрин DM
   generatedSql: "",
   listeners: new Set(),
 
@@ -181,6 +185,40 @@ export function addTableToBuilder(tableObj, options = {}) {
 }
 
 /**
+ * Открывает Генератор шаблонов с указанной таблицей:
+ * - если в шаблоне ещё нет таблиц — начинает шаблон с неё (FROM) и открывает шторку;
+ * - если в шаблоне уже есть таблицы — добавляет её в граф связей к последней добавленной таблице и открывает шторку;
+ * - если таблица уже в шаблоне — просто открывает шторку.
+ * @param {object} tableObj { db, schema, table }
+ * @returns {boolean}
+ */
+export function openOrAddTableToBuilder(tableObj) {
+  if (!tableObj || !tableObj.table) return false;
+
+  const key = getTableKey(tableObj);
+  const existing = templateBuilderState.selectedTables;
+  const alreadyExists = existing.some(t => getTableKey(t) === key);
+
+  let addOptions = {};
+  if (!alreadyExists && existing.length > 0) {
+    const lastTable = existing[existing.length - 1];
+    const lastKey = getTableKey(lastTable);
+    if (lastKey && lastKey !== key) {
+      addOptions = { parentKey: lastKey };
+    }
+  }
+
+  toggleTemplateBuilder(true);
+
+  if (alreadyExists) {
+    showToast(`Таблица ${tableObj.table} уже в шаблоне`, "info");
+    return false;
+  }
+
+  return addTableToBuilder(tableObj, addOptions);
+}
+
+/**
  * Удаляет таблицу из конструктора.
  * @param {string} tableKey 
  */
@@ -195,6 +233,7 @@ export function removeTableFromBuilder(tableKey) {
   delete templateBuilderState.expandedFilterKeys[normKey];
   delete templateBuilderState.timelineSelectedColumns[normKey];
   delete templateBuilderState.timelineCollapsedTables[normKey];
+  delete templateBuilderState.factDateSliceColumns[normKey];
 
   // Если у других таблиц удаляемая таблица была родителем, удаляем привязку
   for (const [k, p] of Object.entries(templateBuilderState.userSelectedParents)) {
@@ -521,6 +560,9 @@ export function clearBuilderTables() {
   templateBuilderState.timelineSelectedColumns = {};
   templateBuilderState.timelineColumnFilter = "";
   templateBuilderState.timelineCollapsedTables = {};
+  templateBuilderState.filterIsActiveOnly = false;
+  templateBuilderState.factDateSliceColumns = {};
+  templateBuilderState.enableDmReportDateSlice = false;
   templateBuilderState.graphViewTransform = { scale: 1, tx: 0, ty: 0, initialized: false };
   templateBuilderState.generatedSql = "";
   templateBuilderState.notify();
@@ -675,6 +717,61 @@ export function clearTableFilter(tableKey) {
 }
 
 /**
+ * Переключает фильтр актуальных версий (is_active = true) для таблиц-измерений DDS (SCD2).
+ */
+export function setFilterIsActiveOnly(enabled) {
+  const next = !!enabled;
+  templateBuilderState.filterIsActiveOnly = next;
+  if (next) {
+    templateBuilderState.enableDmReportDateSlice = false;
+    templateBuilderState.factDateSliceColumns = {};
+  }
+  if (templateBuilderState.generatedSql) {
+    generateTemplateSql({ scrollToResult: false });
+  } else {
+    templateBuilderState.notify();
+  }
+}
+
+/**
+ * Выбирает date/timestamp-колонку таблицы-факта DDS (FROM) для условия BETWEEN в джойнах DDS-измерений.
+ */
+export function setFactDateSliceColumn(tableKey, colName) {
+  if (!tableKey) return;
+  const normKey = tableKey.toLowerCase();
+  const trimmed = typeof colName === "string" ? colName.trim() : "";
+  if (trimmed) {
+    templateBuilderState.factDateSliceColumns[normKey] = trimmed;
+    templateBuilderState.filterIsActiveOnly = false;
+    templateBuilderState.enableDmReportDateSlice = false;
+  } else {
+    delete templateBuilderState.factDateSliceColumns[normKey];
+  }
+  if (templateBuilderState.generatedSql) {
+    generateTemplateSql({ scrollToResult: false });
+  } else {
+    templateBuilderState.notify();
+  }
+}
+
+/**
+ * Переключает условие report_date BETWEEN dwh_start_date AND dwh_end_date для витрины DM (FROM).
+ */
+export function setDmReportDateSlice(enabled) {
+  const next = !!enabled;
+  templateBuilderState.enableDmReportDateSlice = next;
+  if (next) {
+    templateBuilderState.filterIsActiveOnly = false;
+    templateBuilderState.factDateSliceColumns = {};
+  }
+  if (templateBuilderState.generatedSql) {
+    generateTemplateSql({ scrollToResult: false });
+  } else {
+    templateBuilderState.notify();
+  }
+}
+
+/**
  * Запускает генерацию шаблона SQL.
  * @param {object} [opts] { scrollToResult: boolean, skipNotify: boolean }
  */
@@ -710,6 +807,16 @@ export function generateTemplateSql(opts = {}) {
     }
   }
 
+  const activeBaseKey = (
+    templateBuilderState.baseTableKey &&
+    templateBuilderState.selectedTables.some(t => getTableKey(t) === templateBuilderState.baseTableKey)
+  )
+    ? templateBuilderState.baseTableKey
+    : getTableKey(templateBuilderState.selectedTables[0]);
+  const factDateSliceColumn = activeBaseKey
+    ? (templateBuilderState.factDateSliceColumns[activeBaseKey] || "")
+    : "";
+
   const sql = generateSqlTemplate(templateBuilderState.selectedTables, {
     catalogData: catalogData,
     baseTableKey: templateBuilderState.baseTableKey,
@@ -719,7 +826,10 @@ export function generateTemplateSql(opts = {}) {
     enableTimelineSlicing: templateBuilderState.enableTimelineSlicing,
     timelineColumns: isSelectedAttrMode ? templateBuilderState.timelineSelectedColumns : null,
     selectedColumns: isSelectedAttrMode ? templateBuilderState.timelineSelectedColumns : null,
-    userTableFilters: templateBuilderState.userTableFilters
+    userTableFilters: templateBuilderState.userTableFilters,
+    filterIsActiveOnly: isSlicing ? false : !!templateBuilderState.filterIsActiveOnly,
+    factDateSliceColumn: isSlicing ? "" : factDateSliceColumn,
+    enableDmReportDateSlice: isSlicing ? false : !!templateBuilderState.enableDmReportDateSlice
   });
 
   templateBuilderState.generatedSql = sql;
@@ -1132,6 +1242,223 @@ function escapeHtml(str) {
     .replace(/'/g, "&#039;");
 }
 
+function ensureScdFiltersRoot(settingsGrid, tlAttrRoot = null) {
+  let root = document.getElementById("tb-scd-filters-root");
+  if (!root && settingsGrid) {
+    root = document.createElement("div");
+    root.id = "tb-scd-filters-root";
+    root.className = "tb-scd-filters-root";
+    if (tlAttrRoot && tlAttrRoot.parentElement === settingsGrid) {
+      settingsGrid.insertBefore(root, tlAttrRoot);
+    } else {
+      settingsGrid.appendChild(root);
+    }
+  } else if (root && settingsGrid) {
+    if (tlAttrRoot && tlAttrRoot.parentElement === settingsGrid) {
+      if (root.parentElement !== settingsGrid || root.nextElementSibling !== tlAttrRoot) {
+        settingsGrid.insertBefore(root, tlAttrRoot);
+      }
+    } else if (root.parentElement !== settingsGrid) {
+      settingsGrid.appendChild(root);
+    }
+  }
+
+  if (root && !root.dataset.scdBound) {
+    root.dataset.scdBound = "1";
+    root.addEventListener("change", (e) => {
+      const target = e.target;
+      if (!target) return;
+      if (target.id === "tb-is-active-checkbox") {
+        setFilterIsActiveOnly(target.checked);
+      } else if (target.id === "tb-fact-date-select") {
+        setFactDateSliceColumn(target.dataset.fromKey, target.value);
+      } else if (target.id === "tb-dm-report-date-checkbox") {
+        setDmReportDateSlice(target.checked);
+      }
+    });
+  }
+
+  return root;
+}
+
+function renderScdFiltersPanel(root, catalogData, isSlicing) {
+  if (!root) return;
+  const tables = templateBuilderState.selectedTables;
+  if (!tables || tables.length === 0) {
+    templateBuilderState.filterIsActiveOnly = false;
+    templateBuilderState.enableDmReportDateSlice = false;
+    root.innerHTML = "";
+    root.dataset.renderKey = "";
+    root.classList.remove("is-open");
+    return;
+  }
+
+  const plan = buildJoinPlan(tables, {
+    catalogData,
+    baseTableKey: templateBuilderState.baseTableKey,
+    defaultJoinType: templateBuilderState.defaultJoinType,
+    userSelectedSources: templateBuilderState.userSelectedSources,
+    userSelectedParents: templateBuilderState.userSelectedParents
+  });
+  const caps = getScdFilterCapabilities(plan, catalogData);
+
+  if (!caps.hasAnyDdsDim) {
+    templateBuilderState.filterIsActiveOnly = false;
+  }
+  if (!caps.dmReportDateCol) {
+    templateBuilderState.enableDmReportDateSlice = false;
+  }
+
+  const showIsActive = caps.hasAnyDdsDim;
+  const showFactDate = caps.fromDateColumns.length > 0;
+  const showDmReportDate = Boolean(caps.dmReportDateCol);
+
+  if (!showIsActive && !showFactDate && !showDmReportDate) {
+    root.innerHTML = "";
+    root.dataset.renderKey = "";
+    root.classList.remove("is-open");
+    return;
+  }
+
+  root.classList.add("is-open");
+
+  const fromKey = plan.fromKey || getTableKey(plan.fromTable);
+  const fromAlias = plan.fromAlias || "t";
+  const rawSelectedFactCol = templateBuilderState.factDateSliceColumns[fromKey] || "";
+  const matchedFactCol = caps.fromDateColumns.find(
+    c => c.name.toLowerCase() === rawSelectedFactCol.toLowerCase()
+  );
+  const selectedFactCol = matchedFactCol ? matchedFactCol.name : "";
+  if (rawSelectedFactCol && !matchedFactCol) {
+    delete templateBuilderState.factDateSliceColumns[fromKey];
+  }
+
+  const dmReportChecked = !isSlicing && showDmReportDate && !!templateBuilderState.enableDmReportDateSlice;
+  const hasActiveBetween = !isSlicing && (Boolean(selectedFactCol) || dmReportChecked);
+  if (hasActiveBetween && templateBuilderState.filterIsActiveOnly) {
+    templateBuilderState.filterIsActiveOnly = false;
+  }
+  const isActiveChecked = !isSlicing && !hasActiveBetween && !!templateBuilderState.filterIsActiveOnly;
+
+  // Взаимное скрытие: при активном BETWEEN скрываем is_active = true, при активном is_active = true скрываем BETWEEN
+  const renderIsActive = showIsActive && !hasActiveBetween;
+  const renderFactDate = showFactDate && !isActiveChecked;
+  const renderDmReportDate = showDmReportDate && !isActiveChecked;
+
+  const renderKey = [
+    renderIsActive ? "1" : "0",
+    renderFactDate ? "1" : "0",
+    renderDmReportDate ? "1" : "0",
+    caps.fromIsDdsDim ? "1" : "0",
+    caps.hasJoinedDdsDim ? "1" : "0",
+    isSlicing ? "1" : "0",
+    isActiveChecked ? "1" : "0",
+    fromKey,
+    fromAlias,
+    caps.fromDateColumns.map(c => `${c.name}:${c.type}`).join(","),
+    selectedFactCol,
+    caps.dmReportDateCol || "",
+    dmReportChecked ? "1" : "0"
+  ].join("|");
+
+  if (root.dataset.renderKey === renderKey) {
+    return;
+  }
+  root.dataset.renderKey = renderKey;
+
+  const cardsHtml = [];
+
+  if (renderIsActive) {
+    let isActiveHint = "";
+    if (isSlicing) {
+      isActiveHint = "Не применяется при включённом <code>Timeline Slicing</code> — нарезка использует все версии истории.";
+    } else if (caps.fromIsDdsDim && caps.hasJoinedDdsDim) {
+      isActiveHint = `Добавит <code>${escapeHtml(fromAlias)}.is_active = true</code> в <code>WHERE</code> и <code>&lt;dim&gt;.is_active = true</code> во все <code>JOIN</code> с DDS-измерениями.`;
+    } else if (caps.fromIsDdsDim) {
+      isActiveHint = `Добавит <code>WHERE ${escapeHtml(fromAlias)}.is_active = true</code> для основной таблицы <code>FROM</code>.`;
+    } else {
+      isActiveHint = "Добавит <code>&lt;dim&gt;.is_active = true</code> во все условия <code>JOIN</code> с DDS-измерениями.";
+    }
+
+    cardsHtml.push(`
+      <div class="tb-scd-filter-card ${isActiveChecked ? 'is-active' : ''} ${isSlicing ? 'is-disabled' : ''}">
+        <div class="tb-timeline-header-line">
+          <label class="tb-checkbox-label" for="tb-is-active-checkbox">
+            <input type="checkbox"
+                   id="tb-is-active-checkbox"
+                   class="tb-checkbox"
+                   ${isActiveChecked ? 'checked' : ''}
+                   ${isSlicing ? 'disabled' : ''}>
+            <span class="tb-checkbox-text">
+              <span>Только актуальные записи</span>
+              <code class="tb-scd-code">is_active = true</code>
+              <span class="tb-timeline-badge">DDS SCD2</span>
+            </span>
+          </label>
+        </div>
+        <div class="tb-timeline-hint">${isActiveHint}</div>
+      </div>
+    `);
+  }
+
+  if (renderFactDate) {
+    const factDateHint = selectedFactCol
+      ? `Во все <code>JOIN</code> с DDS-измерениями добавлено: <code>${escapeHtml(fromAlias)}.${escapeHtml(selectedFactCol)} BETWEEN &lt;dim&gt;.dwh_start_date AND &lt;dim&gt;.dwh_end_date</code>`
+      : `Выберите <code>date</code>/<code>timestamp</code>-поле таблицы <code>${escapeHtml(plan.fromTable.table)}</code> — добавит <code>&lt;поле&gt; BETWEEN dwh_start_date AND dwh_end_date</code> во все <code>JOIN</code> с DDS-измерениями.`;
+
+    cardsHtml.push(`
+      <div class="tb-scd-filter-card ${selectedFactCol ? 'is-active' : ''}">
+        <div class="tb-scd-card-header">
+          <label class="tb-scd-card-title" for="tb-fact-date-select">
+            <span>Срез DDS-измерений на дату факта</span>
+            <span class="tb-timeline-badge">BETWEEN</span>
+          </label>
+        </div>
+        <div class="tb-scd-select-row">
+          <select id="tb-fact-date-select"
+                  class="tb-select tb-scd-select"
+                  data-from-key="${escapeHtml(fromKey)}">
+            <option value="">— Не применять (без среза по дате) —</option>
+            ${caps.fromDateColumns.map(col => {
+              const isSel = col.name.toLowerCase() === selectedFactCol.toLowerCase();
+              const title = col.description
+                ? `${col.name} (${col.type}) — ${col.description}`
+                : `${col.name} (${col.type})`;
+              return `<option value="${escapeHtml(col.name)}" ${isSel ? 'selected' : ''} title="${escapeHtml(title)}">${escapeHtml(col.name)} (${escapeHtml(col.type)})</option>`;
+            }).join("")}
+          </select>
+        </div>
+        <div class="tb-timeline-hint tb-scd-hint--flush">${factDateHint}</div>
+      </div>
+    `);
+  }
+
+  if (renderDmReportDate) {
+    cardsHtml.push(`
+      <div class="tb-scd-filter-card ${dmReportChecked ? 'is-active' : ''}">
+        <div class="tb-timeline-header-line">
+          <label class="tb-checkbox-label" for="tb-dm-report-date-checkbox">
+            <input type="checkbox"
+                   id="tb-dm-report-date-checkbox"
+                   class="tb-checkbox"
+                   ${dmReportChecked ? 'checked' : ''}>
+            <span class="tb-checkbox-text">
+              <span>Срез DDS-измерений по</span>
+              <code class="tb-scd-code">${escapeHtml(caps.dmReportDateCol)}</code>
+              <span class="tb-timeline-badge">BETWEEN</span>
+            </span>
+          </label>
+        </div>
+        <div class="tb-timeline-hint">
+          Добавит <code>${escapeHtml(fromAlias)}.${escapeHtml(caps.dmReportDateCol)} BETWEEN &lt;dim&gt;.dwh_start_date AND &lt;dim&gt;.dwh_end_date</code> во все <code>JOIN</code> с DDS-измерениями.
+        </div>
+      </div>
+    `);
+  }
+
+  root.innerHTML = cardsHtml.join("");
+}
+
 function ensureTimelineAttrRoot(settingsGrid) {
   let root = document.getElementById("tb-tl-attr-root");
   if (!root && settingsGrid) {
@@ -1441,7 +1768,7 @@ function renderTimelineAttributePanel(root) {
   renderTimelineAttributeList(root);
 }
 
-function updateBuilderUI() {
+export function updateBuilderUI() {
   const count = templateBuilderState.selectedTables.length;
   const countEl = document.getElementById("tb-table-count");
   if (countEl) {
@@ -1488,6 +1815,10 @@ function updateBuilderUI() {
   }
 
   const tlAttrRoot = ensureTimelineAttrRoot(settingsGrid);
+  const scdFiltersRoot = ensureScdFiltersRoot(settingsGrid, tlAttrRoot);
+  if (scdFiltersRoot) {
+    renderScdFiltersPanel(scdFiltersRoot, window.catalogData || null, isTimelineSlicingActive(window.catalogData || null));
+  }
   if (tlAttrRoot) {
     renderTimelineAttributePanel(tlAttrRoot);
   }
@@ -1499,6 +1830,124 @@ function updateBuilderUI() {
 
   const resultContainer = document.getElementById("tb-result-container");
   renderOutput(resultContainer);
+
+  syncAllTablePageBuilderButtons();
+}
+
+const TB_TABLE_ACTION_ICON = `<svg viewBox="0 0 24 24" class="tb-btn-icon" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19.439 7.85c0-1.02-.83-1.85-1.85-1.85h-2.18a2.5 2.5 0 0 0-4.818 0H8.41a1.85 1.85 0 0 0-1.85 1.85v2.18a2.5 2.5 0 0 1 0 4.818v2.18c0 1.02.83 1.85 1.85 1.85h2.18a2.5 2.5 0 0 1 4.818 0h2.18c1.02 0 1.85-.83 1.85-1.85v-2.18a2.5 2.5 0 0 0 0-4.818v-2.18z"></path></svg>`;
+
+/**
+ * Извлекает { db, schema, table } из DOM-элемента .table-view (через data-* или id).
+ */
+export function resolveTableInfoFromElement(tableDiv, catalogData = (typeof window !== "undefined" ? window.catalogData : null) || null) {
+  if (!tableDiv) return null;
+  const dsDb = tableDiv.dataset?.db;
+  const dsSchema = tableDiv.dataset?.schema;
+  const dsTable = tableDiv.dataset?.table;
+  if (dsDb && dsSchema && dsTable) {
+    return { db: dsDb, schema: dsSchema, table: dsTable };
+  }
+
+  const rawId = tableDiv.id || "";
+  if (!rawId) return null;
+
+  if (catalogData && typeof catalogData === "object") {
+    const parts = rawId.split("-");
+    if (parts.length >= 3) {
+      const dbCand = parts[0];
+      const schemaCand = parts[1];
+      const tblCand = parts.slice(2).join("-");
+      if (catalogData[dbCand]?.[schemaCand]?.[tblCand]) {
+        return { db: dbCand, schema: schemaCand, table: tblCand };
+      }
+    }
+    for (const [dbName, schemas] of Object.entries(catalogData)) {
+      if (!schemas || typeof schemas !== "object") continue;
+      for (const [schemaName, tables] of Object.entries(schemas)) {
+        if (!tables || typeof tables !== "object") continue;
+        for (const tableName of Object.keys(tables)) {
+          if (`${dbName}-${schemaName}-${tableName}` === rawId) {
+            return { db: dbName, schema: schemaName, table: tableName };
+          }
+        }
+      }
+    }
+  }
+
+  return parseTableFromHref(rawId);
+}
+
+/**
+ * Создаёт или синхронизирует кнопку быстрого старта / добавления в Генератор шаблонов
+ * в панели действий вкладки «Колонки» слева от строки поиска (.col-filter).
+ */
+export function syncTablePageBuilderButton(tableDiv) {
+  if (!tableDiv || typeof tableDiv.querySelector !== "function") return null;
+  const tableInfo = resolveTableInfoFromElement(tableDiv);
+  if (!tableInfo || !tableInfo.table) return null;
+
+  const colFilter = tableDiv.querySelector(".pane-cols .col-filter") || tableDiv.querySelector(".col-filter");
+  const actionsContainer = colFilter ? colFilter.parentElement : tableDiv.querySelector(".pane-cols .table-actions");
+  if (!actionsContainer) return null;
+
+  let btn = actionsContainer.querySelector(".tb-table-action-btn") || tableDiv.querySelector(".tb-table-action-btn");
+  if (!btn) {
+    btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tb-table-action-btn";
+  }
+
+  if (btn.parentElement !== actionsContainer) {
+    if (typeof actionsContainer.insertBefore === "function") {
+      actionsContainer.insertBefore(btn, colFilter || null);
+    } else {
+      actionsContainer.appendChild(btn);
+    }
+  }
+
+  if (!btn.dataset.tbBound) {
+    btn.dataset.tbBound = "1";
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openOrAddTableToBuilder({
+        db: btn.dataset.db || tableInfo.db,
+        schema: btn.dataset.schema || tableInfo.schema,
+        table: btn.dataset.table || tableInfo.table
+      });
+    });
+  }
+
+  btn.dataset.db = tableInfo.db;
+  btn.dataset.schema = tableInfo.schema;
+  btn.dataset.table = tableInfo.table;
+
+  const key = getTableKey(tableInfo);
+  const selected = templateBuilderState.selectedTables;
+  const alreadyAdded = selected.some(t => getTableKey(t) === key);
+
+  btn.classList.remove("tb-table-action-btn--append", "tb-table-action-btn--added");
+
+  if (alreadyAdded) {
+    btn.classList.add("tb-table-action-btn--added");
+    btn.title = `Таблица ${tableInfo.table} уже в шаблоне — нажмите, чтобы открыть Генератор шаблонов`;
+    btn.innerHTML = `${TB_TABLE_ACTION_ICON}<span>В шаблоне ✓</span>`;
+  } else if (selected.length > 0) {
+    const lastTable = selected[selected.length - 1];
+    btn.classList.add("tb-table-action-btn--append");
+    btn.title = `Добавить ${tableInfo.table} в Генератор шаблонов и соединить с ${lastTable.table}`;
+    btn.innerHTML = `${TB_TABLE_ACTION_ICON}<span>+ В шаблон</span><span class="tb-table-action-target">к ${escapeHtml(lastTable.table)}</span>`;
+  } else {
+    btn.title = `Открыть Генератор шаблонов с таблицей ${tableInfo.table} (FROM)`;
+    btn.innerHTML = `${TB_TABLE_ACTION_ICON}<span>В генератор шаблонов</span>`;
+  }
+
+  return btn;
+}
+
+export function syncAllTablePageBuilderButtons() {
+  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+  document.querySelectorAll(".table-view").forEach(div => syncTablePageBuilderButton(div));
 }
 
 // ============================================================================
@@ -1641,9 +2090,30 @@ export function initTemplateBuilder() {
     }
   });
 
+  // Левый клик по таблице в боковой панели (#tree или поиск сайдбара) скрывает шторку конструктора
+  // и позволяет сразу перейти на страницу выбранной таблицы (черновик в конструкторе сохраняется).
+  // Клики по <details>/<summary>, поиску, скроллбару и Drag & Drop шторку не закрывают.
+  const sidebarEl = document.getElementById("sidebar");
+  if (sidebarEl) {
+    sidebarEl.addEventListener("click", (e) => {
+      if (!templateBuilderState.isOpen) return;
+      if ((e.button !== undefined && e.button !== 0) || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+      if (document.body?.classList?.contains("tb-dragging-active")) return;
+
+      const targetEl = e.target?.nodeType === 1 ? e.target : (e.target?.parentElement || e.target);
+      const tableTarget = targetEl?.closest?.("#tree a[href^='#'], .sidebar-dropdown-item[data-href]");
+      if (!tableTarget) return;
+
+      const href = tableTarget.getAttribute?.("href") || tableTarget.dataset?.href || "";
+      if (!href || href === "#home") return;
+
+      toggleTemplateBuilder(false);
+    }, true);
+  }
+
   // Закрытие панели при клике мышкой вне шторки:
-  // ПРАВИЛО: Никакой клик в левой боковой панели (сайдбаре) не должен сворачивать правую панель.
-  // Только клики в центральной рабочей области (.content) должны сворачивать правую панель.
+  // ПРАВИЛО: клик по папкам/поиску/скроллбару левой боковой панели не должен сворачивать правую панель.
+  // Только клики в центральной рабочей области (.content) или переход по таблице в сайдбаре сворачивают её.
   let mouseDownTarget = null;
 
   document.addEventListener("mousedown", (e) => {
@@ -1660,8 +2130,8 @@ export function initTemplateBuilder() {
       return;
     }
 
-    // 2. Если клик по кнопке в шапке (у неё собственный обработчик toggle)
-    if (e.target.closest("#tb-header-toggle-btn")) return;
+    // 2. Если клик по кнопке в шапке или на странице таблицы (у них собственный обработчик)
+    if (e.target.closest("#tb-header-toggle-btn") || e.target.closest(".tb-table-action-btn")) return;
 
     // 3. Если клик по тосту или краевой зоне
     if (e.target.closest(".tb-toast") || e.target.closest("#tb-edge-dropzone")) return;
@@ -1707,8 +2177,14 @@ window.setTemplateTableParent = setTableParent;
 window.toggleTableFilterBox = toggleTableFilterBox;
 window.setTableFilter = setTableFilter;
 window.clearTableFilter = clearTableFilter;
+window.setFilterIsActiveOnly = setFilterIsActiveOnly;
+window.setFactDateSliceColumn = setFactDateSliceColumn;
+window.setDmReportDateSlice = setDmReportDateSlice;
 window.addMissingTable = function (db, schema, table) {
   addTableToBuilder({ db, schema, table });
+};
+window.openOrAddTableToTemplateBuilder = function (db, schema, table) {
+  return openOrAddTableToBuilder({ db, schema, table });
 };
 window.generateTemplateSql = generateTemplateSql;
 window.openTimelineSlicingHelpModal = openTimelineSlicingHelpModal;

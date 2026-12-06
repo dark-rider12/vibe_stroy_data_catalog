@@ -2191,6 +2191,102 @@ function getTableColumns(tableObj, catalogData) {
   return getTableColumnObjects(tableObj, catalogData).map(c => c.name);
 }
 
+const SCD2_DIMENSION_COLUMNS = ["is_active", "is_deleted", "dwh_start_date", "dwh_end_date"];
+
+/**
+ * Проверяет, является ли таблица версионным измерением SCD Type 2 слоя dds
+ * (содержит все 4 технических поля: is_active, is_deleted, dwh_start_date, dwh_end_date).
+ */
+export function isDdsScd2Dimension(tableObj, catalogData) {
+  if (!tableObj || (tableObj.db || "").toLowerCase() !== "dds") return false;
+  const cols = getTableColumnObjects(tableObj, catalogData);
+  if (cols.length === 0) return false;
+  const colSet = new Set(cols.map(c => (c.name || "").toLowerCase()));
+  return SCD2_DIMENSION_COLUMNS.every(name => colSet.has(name));
+}
+
+/**
+ * Проверяет, является ли таблица таблицей-фактом слоя dds
+ * (слой dds, без технических полей историчности SCD2 и не ручной справочник ref_manual_*).
+ */
+export function isDdsFactTable(tableObj, catalogData) {
+  if (!tableObj || (tableObj.db || "").toLowerCase() !== "dds") return false;
+  const tName = (tableObj.table || "").toLowerCase();
+  if (!tName || tName.startsWith("ref_manual_")) return false;
+  const cols = getTableColumnObjects(tableObj, catalogData);
+  if (cols.length === 0) return false;
+  const colSet = new Set(cols.map(c => (c.name || "").toLowerCase()));
+  return !SCD2_DIMENSION_COLUMNS.some(name => colSet.has(name));
+}
+
+/**
+ * Возвращает список колонок таблицы с типом date или timestamp.
+ * Бизнес-поля перечисляются раньше технических (например, load_dttm).
+ */
+export function getDateTimestampColumns(tableObj, catalogData) {
+  const cols = getTableColumnObjects(tableObj, catalogData);
+  const businessCols = [];
+  const techCols = [];
+  for (const col of cols) {
+    if (!col || !col.name) continue;
+    if (!/\b(date|timestamp|timestamptz)\b/i.test(String(col.type || ""))) continue;
+    const item = {
+      name: col.name,
+      type: col.type || "",
+      description: col.description || ""
+    };
+    if (TECHNICAL_COLUMN_NAMES.has(col.name.toLowerCase())) {
+      techCols.push(item);
+    } else {
+      businessCols.push(item);
+    }
+  }
+  return [...businessCols, ...techCols];
+}
+
+/**
+ * Для витрины слоя dm возвращает каноническое имя колонки report_date (если присутствует).
+ */
+export function getDmReportDateColumn(tableObj, catalogData) {
+  if (!tableObj || (tableObj.db || "").toLowerCase() !== "dm") return null;
+  const cols = getTableColumnObjects(tableObj, catalogData);
+  const found = cols.find(c => (c.name || "").toLowerCase() === "report_date");
+  return found ? found.name : null;
+}
+
+/**
+ * Определяет доступные опции исторической фильтрации SCD2 для текущего плана соединения.
+ */
+export function getScdFilterCapabilities(plan, catalogData) {
+  if (!plan || !plan.fromTable) {
+    return {
+      hasAnyDdsDim: false,
+      hasJoinedDdsDim: false,
+      fromIsDdsDim: false,
+      fromDateColumns: [],
+      dmReportDateCol: null
+    };
+  }
+  const { fromTable, joinPlan = [] } = plan;
+  const fromIsDdsDim = isDdsScd2Dimension(fromTable, catalogData);
+  const hasJoinedDdsDim = joinPlan.some(j => isDdsScd2Dimension(j.table, catalogData));
+  const hasAnyDdsDim = fromIsDdsDim || hasJoinedDdsDim;
+  const fromDateColumns = (hasJoinedDdsDim && isDdsFactTable(fromTable, catalogData))
+    ? getDateTimestampColumns(fromTable, catalogData)
+    : [];
+  const dmReportDateCol = hasJoinedDdsDim
+    ? getDmReportDateColumn(fromTable, catalogData)
+    : null;
+
+  return {
+    hasAnyDdsDim,
+    hasJoinedDdsDim,
+    fromIsDdsDim,
+    fromDateColumns,
+    dmReportDateCol
+  };
+}
+
 /**
  * Извлекает имена ключевых колонок базовой таблицы (FROM), по которым выполняется нарезка Timeline Slicing.
  */
@@ -2966,7 +3062,10 @@ export function generateSqlTemplate(tables, options = {}) {
     enableTimelineSlicing = false,
     timelineColumns = null,
     selectedColumns = null,
-    userTableFilters = null
+    userTableFilters = null,
+    filterIsActiveOnly = false,
+    factDateSliceColumn = "",
+    enableDmReportDateSlice = false
   } = options;
 
   if (!tables || tables.length === 0) {
@@ -3063,6 +3162,23 @@ export function generateSqlTemplate(tables, options = {}) {
   const fromFullName = getSourceRef(fromTable);
   lines.push(`FROM ${fromFullName} ${fromAlias}`);
 
+  const fromIsDdsDim = isDdsScd2Dimension(fromTable, catalogData);
+  let betweenDateCol = null;
+  if (factDateSliceColumn && isDdsFactTable(fromTable, catalogData)) {
+    const reqLow = String(factDateSliceColumn).trim().toLowerCase();
+    const matchedDateCol = getDateTimestampColumns(fromTable, catalogData)
+      .find(c => c.name.toLowerCase() === reqLow);
+    if (matchedDateCol) {
+      betweenDateCol = matchedDateCol.name;
+    }
+  } else if (enableDmReportDateSlice) {
+    betweenDateCol = getDmReportDateColumn(fromTable, catalogData);
+  }
+  const effectiveFilterIsActiveOnly = !!filterIsActiveOnly && !betweenDateCol;
+
+  let appliedIsActiveCount = 0;
+  let appliedBetweenCount = 0;
+
   // 3. Блоки JOIN с поддержкой внешних таблиц (ext_*) и предфильтрующих CTE
   for (const j of effectiveJoinPlan) {
     const fullTarget = getSourceRef(j.table);
@@ -3073,6 +3189,22 @@ export function generateSqlTemplate(tables, options = {}) {
     const jt = j.joinType === "INNER JOIN" ? "JOIN" : j.joinType;
     lines.push(`${jt} ${fullTarget} ${j.alias}`);
     lines.push(`    ON ${j.condition} ${comment}`.trimEnd());
+
+    if (isDdsScd2Dimension(j.table, catalogData)) {
+      if (effectiveFilterIsActiveOnly) {
+        lines.push(`   AND ${j.alias}.is_active = true`);
+        appliedIsActiveCount++;
+      }
+      if (betweenDateCol) {
+        lines.push(`   AND ${fromAlias}.${betweenDateCol} BETWEEN ${j.alias}.dwh_start_date AND ${j.alias}.dwh_end_date`);
+        appliedBetweenCount++;
+      }
+    }
+  }
+
+  if (effectiveFilterIsActiveOnly && fromIsDdsDim) {
+    lines.push(`WHERE ${fromAlias}.is_active = true`);
+    appliedIsActiveCount++;
   }
 
   lines.push(";");
@@ -3080,6 +3212,15 @@ export function generateSqlTemplate(tables, options = {}) {
   // 4. Пояснения в подвале скрипта
   lines.push("");
   lines.push("/* ----------------------------------------------------------------------------");
+  if (appliedIsActiveCount > 0 || appliedBetweenCount > 0) {
+    lines.push("Примененные фильтры историчности (SCD2):");
+    if (appliedIsActiveCount > 0) {
+      lines.push(" * is_active = true для таблиц-измерений DDS");
+    }
+    if (appliedBetweenCount > 0 && betweenDateCol) {
+      lines.push(` * ${fromAlias}.${betweenDateCol} BETWEEN dwh_start_date AND dwh_end_date для присоединённых измерений DDS`);
+    }
+  }
   if (filterMap.size > 0) {
     lines.push("Примененные фильтры таблиц (WHERE):");
     for (const f of filterMap.values()) {

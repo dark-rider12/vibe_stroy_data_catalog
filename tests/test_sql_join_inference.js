@@ -14,7 +14,12 @@ import {
   extractCleanKeyCondition,
   resetJoinKnowledgeGraph,
   hasHistoricalDates,
-  canApplyTimelineSlicing
+  canApplyTimelineSlicing,
+  isDdsScd2Dimension,
+  isDdsFactTable,
+  getDateTimestampColumns,
+  getDmReportDateColumn,
+  getScdFilterCapabilities
 } from "../src/utils/sqlJoinInference.js";
 
 function runTest() {
@@ -999,6 +1004,178 @@ function runTest() {
             throw new Error(`Пустой словарь selectedColumns должен откатываться к стандартному alias.*! Получено:\n${normalEmptyFallbackSql}`);
           }
 
+          // 21. Тест опционального фильтра is_active = true для таблиц-измерений DDS (SCD2)
+          resetJoinKnowledgeGraph();
+          const scdFilterTables = [
+            { db: "dds", schema: "core", table: "account_detail" },
+            { db: "dds", schema: "core", table: "card_detail" },
+            { db: "dds", schema: "core", table: "client_account_profile" }
+          ];
+          const sqlDefaultNoIsActive = generateSqlTemplate(scdFilterTables, {
+            catalogData,
+            baseTableKey: "dds.core.account_detail"
+          });
+          if (sqlDefaultNoIsActive.includes("is_active = true")) {
+            throw new Error(`По умолчанию фильтр is_active = true не должен добавляться!\n${sqlDefaultNoIsActive}`);
+          }
+
+          const sqlWithIsActive = generateSqlTemplate(scdFilterTables, {
+            catalogData,
+            baseTableKey: "dds.core.account_detail",
+            filterIsActiveOnly: true
+          });
+          if (!sqlWithIsActive.includes("WHERE ad.is_active = true")) {
+            throw new Error(`При filterIsActiveOnly=true и базовом измерении DDS ожидалось WHERE ad.is_active = true!\n${sqlWithIsActive}`);
+          }
+          if (!sqlWithIsActive.includes("AND cd.is_active = true")) {
+            throw new Error(`При filterIsActiveOnly=true ожидалось AND cd.is_active = true для присоединённого измерения DDS!\n${sqlWithIsActive}`);
+          }
+          if (sqlWithIsActive.includes("cap.is_active = true")) {
+            throw new Error(`Для таблицы без SCD2-полей (client_account_profile) не должно добавляться is_active = true!\n${sqlWithIsActive}`);
+          }
+
+          // Одиночная таблица-измерение DDS с filterIsActiveOnly: true
+          const sqlSingleDimIsActive = generateSqlTemplate(
+            [{ db: "dds", schema: "core", table: "account_detail" }],
+            { catalogData, filterIsActiveOnly: true }
+          );
+          if (!sqlSingleDimIsActive.includes("WHERE ad.is_active = true")) {
+            throw new Error(`Для одиночного измерения DDS ожидалось WHERE ad.is_active = true!\n${sqlSingleDimIsActive}`);
+          }
+
+          // Таблицы других слоёв (dm / ods) не должны считаться измерениями DDS
+          if (isDdsScd2Dimension({ db: "dm", schema: "core", table: "branch_performance_overview" }, catalogData)) {
+            throw new Error("Таблица слоя dm не должна распознаваться как измерение DDS");
+          }
+          if (isDdsScd2Dimension({ db: "ods", schema: "core", table: "crm_client_address" }, catalogData)) {
+            throw new Error("Таблица слоя ods не должна распознаваться как измерение DDS");
+          }
+
+          // 22. Тест выбора date/timestamp-поля таблицы-факта DDS (FROM) -> BETWEEN в джойнах DDS-измерений
+          const factAndDims = [
+            { db: "dds", schema: "core", table: "transaction_detail" },
+            { db: "dds", schema: "core", table: "account_detail" },
+            { db: "dds", schema: "core", table: "card_detail" },
+            { db: "dds", schema: "core", table: "client_account_profile" }
+          ];
+          const factPlan = buildJoinPlan(factAndDims, {
+            catalogData,
+            baseTableKey: "dds.core.transaction_detail"
+          });
+          const factCaps = getScdFilterCapabilities(factPlan, catalogData);
+          if (!factCaps.hasAnyDdsDim || !factCaps.hasJoinedDdsDim || factCaps.fromIsDdsDim) {
+            throw new Error(`Некорректные capabilities для факта transaction_detail: ${JSON.stringify(factCaps)}`);
+          }
+          const factDateNames = factCaps.fromDateColumns.map(c => c.name);
+          if (!factDateNames.includes("transaction_date") || !factDateNames.includes("transaction_ts")) {
+            throw new Error(`В списке date/timestamp полей transaction_detail ожидались transaction_date и transaction_ts, получено: ${JSON.stringify(factDateNames)}`);
+          }
+
+          const sqlFactBetween = generateSqlTemplate(factAndDims, {
+            catalogData,
+            baseTableKey: "dds.core.transaction_detail",
+            factDateSliceColumn: "transaction_date",
+            filterIsActiveOnly: true
+          });
+          const tdAlias = factPlan.fromAlias;
+          if (!sqlFactBetween.includes(`AND ${tdAlias}.transaction_date BETWEEN ad.dwh_start_date AND ad.dwh_end_date`) ||
+              !sqlFactBetween.includes(`AND ${tdAlias}.transaction_date BETWEEN cd.dwh_start_date AND cd.dwh_end_date`)) {
+            throw new Error(`Ожидалось условие BETWEEN для всех присоединённых измерений DDS (ad и cd)!\n${sqlFactBetween}`);
+          }
+          if (sqlFactBetween.includes(`WHERE ${tdAlias}.is_active = true`)) {
+            throw new Error(`Для таблицы-факта transaction_detail в FROM не должно добавляться WHERE is_active = true!\n${sqlFactBetween}`);
+          }
+          if (sqlFactBetween.includes("is_active = true") || sqlFactBetween.includes("cap.dwh_start_date")) {
+            throw new Error(`При активном factDateSliceColumn (BETWEEN) не должно одновременно добавляться is_active = true (или условие на cap)!\n${sqlFactBetween}`);
+          }
+
+          // При передаче только filterIsActiveOnly: true без BETWEEN — добавляется is_active = true на ad и cd
+          const sqlFactOnlyIsActive = generateSqlTemplate(factAndDims, {
+            catalogData,
+            baseTableKey: "dds.core.transaction_detail",
+            filterIsActiveOnly: true
+          });
+          if (!sqlFactOnlyIsActive.includes("AND ad.is_active = true") ||
+              !sqlFactOnlyIsActive.includes("AND cd.is_active = true") ||
+              sqlFactOnlyIsActive.includes("BETWEEN")) {
+            throw new Error(`При filterIsActiveOnly без BETWEEN должно добавляться is_active = true на ad и cd!\n${sqlFactOnlyIsActive}`);
+          }
+
+          // Ручной справочник dds.core.ref_manual_* не должен определяться как таблица-факт даже при наличии date-поля
+          const manualRefMockCatalog = {
+            dds: {
+              core: {
+                ref_manual_rates: {
+                  columns: [
+                    { name: "rate_id", type: "integer" },
+                    { name: "valid_date", type: "date" }
+                  ]
+                },
+                account_detail: catalogData.dds.core.account_detail
+              }
+            }
+          };
+          if (isDdsFactTable({ db: "dds", schema: "core", table: "ref_manual_rates" }, manualRefMockCatalog)) {
+            throw new Error("Ручной справочник dds.core.ref_manual_* не должен считаться таблицей-фактом DDS");
+          }
+          if (isDdsFactTable({ db: "dds", schema: "core", table: "account_detail" }, catalogData)) {
+            throw new Error("SCD2-измерение account_detail не должно считаться таблицей-фактом DDS");
+          }
+          const manualRefSql = generateSqlTemplate(
+            [
+              { db: "dds", schema: "core", table: "ref_manual_rates" },
+              { db: "dds", schema: "core", table: "account_detail" }
+            ],
+            {
+              catalogData: manualRefMockCatalog,
+              baseTableKey: "dds.core.ref_manual_rates",
+              factDateSliceColumn: "valid_date"
+            }
+          );
+          if (manualRefSql.includes("BETWEEN")) {
+            throw new Error(`Для ref_manual_* в FROM не должно добавляться условие BETWEEN!\n${manualRefSql}`);
+          }
+
+          // 23. Тест витрины DM с полем report_date в FROM -> report_date BETWEEN dwh_start_date AND dwh_end_date
+          const dmAndDdsDims = [
+            { db: "dm", schema: "core", table: "daily_account_snapshot" },
+            { db: "dds", schema: "core", table: "account_detail" },
+            { db: "dm", schema: "core", table: "branch_performance_overview" }
+          ];
+          const dmPlan = buildJoinPlan(dmAndDdsDims, {
+            catalogData,
+            baseTableKey: "dm.core.daily_account_snapshot"
+          });
+          const dmCaps = getScdFilterCapabilities(dmPlan, catalogData);
+          if (dmCaps.dmReportDateCol !== "report_date" || !dmCaps.hasJoinedDdsDim) {
+            throw new Error(`Для daily_account_snapshot + account_detail ожидалось dmReportDateCol='report_date', получено: ${JSON.stringify(dmCaps)}`);
+          }
+          const sqlDmBetween = generateSqlTemplate(dmAndDdsDims, {
+            catalogData,
+            baseTableKey: "dm.core.daily_account_snapshot",
+            enableDmReportDateSlice: true,
+            filterIsActiveOnly: true
+          });
+          if (!sqlDmBetween.includes("JOIN dm.ext_dds.account_detail ad")) {
+            throw new Error(`В кросс-базовом запросе dm+dds ожидался dm.ext_dds.account_detail!\n${sqlDmBetween}`);
+          }
+          if (!sqlDmBetween.includes(`AND ${dmPlan.fromAlias}.report_date BETWEEN ad.dwh_start_date AND ad.dwh_end_date`)) {
+            throw new Error(`Для присоединённого DDS-измерения ad ожидалось условие report_date BETWEEN!\n${sqlDmBetween}`);
+          }
+          if (sqlDmBetween.includes("is_active = true")) {
+            throw new Error(`При активном enableDmReportDateSlice (BETWEEN) не должно одновременно добавляться is_active = true!\n${sqlDmBetween}`);
+          }
+          if (sqlDmBetween.includes("bpo.dwh_start_date") || sqlDmBetween.includes("bpo.is_active = true")) {
+            throw new Error(`Для витрины dm (branch_performance_overview) не должны добавляться фильтры DDS-измерений!\n${sqlDmBetween}`);
+          }
+          if (sqlDmBetween.includes(`WHERE ${dmPlan.fromAlias}.is_active = true`)) {
+            throw new Error(`Для витрины dm в FROM не должно добавляться WHERE is_active = true!\n${sqlDmBetween}`);
+          }
+
+          if (getDmReportDateColumn({ db: "dm", schema: "core", table: "account_card_overview" }, catalogData) !== null) {
+            throw new Error("Для витрины dm без поля report_date getDmReportDateColumn должен возвращать null");
+          }
+
           console.log("✓ Чистый SELECT формируется без CTAS и без шапки");
           console.log("✓ Таблицы из одной БД dds остаются локальными (без ext_*)");
           console.log("✓ Автоматический переход dds.core -> dm.ext_dds при кросс-базовом запросе (dm + dds)");
@@ -1015,6 +1192,7 @@ function runTest() {
           console.log("✓ Выбор конкретных полей в обычном режиме SELECT (включая ключи/тех. поля, алиасирование коллизий и пропуск пустых LEFT JOIN) работает корректно");
           console.log("✓ Пользовательские WHERE-фильтры таблиц (filtered_<alias> CTE) корректно работают в Timeline Slicing и обычном режиме");
           console.log("✓ Парсинг ON с балансом скобок (tsrange, внешние скобки) и поиск промежуточных таблиц-мостов (2-hop/CTE) работают корректно");
+          console.log("✓ Фильтр is_active = true и исторические срезы BETWEEN (факты DDS и витрины DM с report_date) работают корректно");
           console.log("✓ ВСЕ ПРОВЕРКИ JOIN INFERENCE ПРОЙДЕНЫ УСПЕШНО");
           console.log("======================================================");
         }

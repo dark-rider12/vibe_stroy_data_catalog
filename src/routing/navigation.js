@@ -7,6 +7,7 @@ import { initHomeSchemaAnimation } from "../ui/homeAnimation.js";
 import { initTableColumnResize } from "../ui/layout.js";
 import { initScriptLineNumbers, initScriptWordHighlight } from "../utils/helpers.js";
 import { resetColumnFilters, refreshColumnFilterCounts } from "../ui/columnFilter.js";
+import { syncTablePageBuilderButton } from "../ui/templateBuilder.js";
 
 const searchInput = document.getElementById("search-input");
 const searchResultsView = document.getElementById("search-results");
@@ -83,6 +84,7 @@ export function restoreCurrentView() {
 
   if (targetDiv) {
     targetDiv.style.display = "block";
+    syncTablePageBuilderButton(targetDiv);
 
     // Выбор вкладки: если в URL указана вкладка (например, :lineage), активируем её сразу
     let targetTabBtn = null;

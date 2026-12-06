@@ -18,6 +18,16 @@ import {
   setTimelineAttributeMode,
   toggleTimelineColumn,
   selectAllTimelineColumns,
+  setFilterIsActiveOnly,
+  setFactDateSliceColumn,
+  setDmReportDateSlice,
+  removeTableFromBuilder,
+  updateBuilderUI,
+  openOrAddTableToBuilder,
+  resolveTableInfoFromElement,
+  syncTablePageBuilderButton,
+  toggleTemplateBuilder,
+  initTemplateBuilder,
   generateTemplateSql,
   clearBuilderTables
 } from "../src/ui/templateBuilder.js";
@@ -62,6 +72,7 @@ function createMiniElement(tagName = "div") {
     clientHeight: 200,
     parentNode: null,
     style: {},
+    dataset: {},
     set innerHTML(val) {
       innerHtml = String(val || "");
     },
@@ -303,6 +314,339 @@ function runTest() {
       `Обычный SQL должен включать ключи, бизнес-колонки, технические колонки, JOIN и автоалиасы! Получено:\n${templateBuilderState.generatedSql}`);
 
     clearBuilderTables();
+
+    // 6. UI-состояние фильтров историчности SCD2 (is_active = true, выбор даты факта DDS, report_date витрины DM)
+    window.catalogData = {
+      dds: {
+        core: {
+          trx_fact: {
+            columns: [
+              { name: "account_id", type: "bigint" },
+              { name: "trx_date", type: "date" },
+              { name: "trx_ts", type: "timestamp without time zone" }
+            ]
+          },
+          acc_dim: {
+            columns: [
+              { name: "account_id", type: "bigint" },
+              { name: "account_num", type: "text" },
+              { name: "is_active", type: "boolean" },
+              { name: "is_deleted", type: "boolean" },
+              { name: "dwh_start_date", type: "timestamp without time zone" },
+              { name: "dwh_end_date", type: "timestamp without time zone" }
+            ]
+          }
+        }
+      },
+      dm: {
+        core: {
+          snap_mart: {
+            columns: [
+              { name: "account_id", type: "bigint" },
+              { name: "report_date", type: "date" }
+            ],
+            sql_script: "SELECT t.account_id FROM dm.ext_dds.trx_fact t JOIN dm.ext_dds.acc_dim a ON a.account_id = t.account_id"
+          }
+        }
+      }
+    };
+
+    assert(templateBuilderState.filterIsActiveOnly === false, "filterIsActiveOnly должен быть выключен по умолчанию");
+    assert(templateBuilderState.enableDmReportDateSlice === false, "enableDmReportDateSlice должен быть выключен по умолчанию");
+
+    addTableToBuilder({ db: "dds", schema: "core", table: "trx_fact" });
+    addTableToBuilder({ db: "dds", schema: "core", table: "acc_dim" });
+    generateTemplateSql({ scrollToResult: false });
+    assert(!templateBuilderState.generatedSql.includes("is_active = true") &&
+      !templateBuilderState.generatedSql.includes("BETWEEN"),
+      "По умолчанию в SQL не должно быть is_active = true и BETWEEN");
+
+    setFilterIsActiveOnly(true);
+    assert(templateBuilderState.filterIsActiveOnly === true &&
+      templateBuilderState.generatedSql.includes("AND ad.is_active = true") &&
+      !templateBuilderState.generatedSql.includes("BETWEEN"),
+      `При включении is_active = true должен добавляться только фильтр is_active! Получено:\n${templateBuilderState.generatedSql}`);
+
+    setFactDateSliceColumn("dds.core.trx_fact", "trx_date");
+    assert(templateBuilderState.filterIsActiveOnly === false &&
+      !templateBuilderState.generatedSql.includes("is_active = true") &&
+      templateBuilderState.generatedSql.includes("AND tf.trx_date BETWEEN ad.dwh_start_date AND ad.dwh_end_date"),
+      `Выбор BETWEEN должен сбрасывать is_active = true и оставлять только BETWEEN! Получено:\n${templateBuilderState.generatedSql}`);
+
+    // Обратное переключение: включение is_active = true должно сбрасывать выбранный BETWEEN
+    setFilterIsActiveOnly(true);
+    assert(!templateBuilderState.factDateSliceColumns["dds.core.trx_fact"] &&
+      templateBuilderState.generatedSql.includes("AND ad.is_active = true") &&
+      !templateBuilderState.generatedSql.includes("BETWEEN"),
+      `Включение is_active = true должно сбрасывать выбранный BETWEEN! Получено:\n${templateBuilderState.generatedSql}`);
+
+    setFactDateSliceColumn("dds.core.trx_fact", "trx_date");
+    removeTableFromBuilder("dds.core.trx_fact");
+    assert(!templateBuilderState.factDateSliceColumns["dds.core.trx_fact"],
+      "После удаления таблицы-факта выбранная колонка даты должна очищаться");
+
+    clearBuilderTables();
+    addTableToBuilder({ db: "dm", schema: "core", table: "snap_mart" });
+    addTableToBuilder({ db: "dds", schema: "core", table: "acc_dim" });
+    generateTemplateSql({ scrollToResult: false });
+    setFilterIsActiveOnly(true);
+    setDmReportDateSlice(true);
+    assert(templateBuilderState.filterIsActiveOnly === false &&
+      !templateBuilderState.generatedSql.includes("is_active = true") &&
+      templateBuilderState.generatedSql.includes("dm.ext_dds.acc_dim ad") &&
+      templateBuilderState.generatedSql.includes("AND sm.report_date BETWEEN ad.dwh_start_date AND ad.dwh_end_date"),
+      `Для витрины DM с report_date включение BETWEEN должно сбрасывать is_active = true и оставлять только BETWEEN! Получено:\n${templateBuilderState.generatedSql}`);
+
+    // 7. Проверка DOM-рендеринга панели #tb-scd-filters-root через mock settingsGrid
+    clearBuilderTables();
+    const domById = {};
+    const mockSettingsGrid = createMiniElement("div");
+    mockSettingsGrid.insertBefore = (newNode) => {
+      newNode.parentNode = mockSettingsGrid;
+      newNode.parentElement = mockSettingsGrid;
+      mockSettingsGrid.children.push(newNode);
+      if (newNode.id) domById[newNode.id] = newNode;
+      return newNode;
+    };
+    const origAppendChild = mockSettingsGrid.appendChild.bind(mockSettingsGrid);
+    mockSettingsGrid.appendChild = (child) => {
+      child.parentElement = mockSettingsGrid;
+      if (child.id) domById[child.id] = child;
+      return origAppendChild(child);
+    };
+    const mockTimelineGroup = createMiniElement("div");
+    mockTimelineGroup.id = "tb-timeline-group";
+    mockTimelineGroup.closest = (sel) => (sel === ".tb-settings-grid" ? mockSettingsGrid : null);
+    domById["tb-timeline-group"] = mockTimelineGroup;
+
+    const origGetById = document.getElementById;
+    const origCreateEl = document.createElement;
+    document.getElementById = (id) => domById[id] || null;
+    document.createElement = (tag) => createMiniElement(tag);
+    const unsubUi = templateBuilderState.subscribe(updateBuilderUI);
+    try {
+      addTableToBuilder({ db: "dds", schema: "core", table: "trx_fact" });
+      addTableToBuilder({ db: "dds", schema: "core", table: "acc_dim" });
+      const scdRoot = domById["tb-scd-filters-root"];
+      assert(scdRoot && scdRoot.classList.contains("is-open"), "Панель #tb-scd-filters-root должна открываться при наличии DDS-измерений");
+      assert(scdRoot.innerHTML.includes('id="tb-is-active-checkbox"') &&
+        !scdRoot.innerHTML.includes('checked'),
+        "Чекбокс is_active = true должен рендериться выключенным по умолчанию");
+      assert(scdRoot.innerHTML.includes('id="tb-fact-date-select"') &&
+        scdRoot.innerHTML.includes('value="trx_date"') &&
+        scdRoot.innerHTML.includes('value="trx_ts"') &&
+        !scdRoot.innerHTML.includes('id="tb-dm-report-date-checkbox"'),
+        "Для факта DDS должен рендериться select с date/timestamp полями и без чекбокса DM report_date");
+
+      // Проверяем взаимное скрытие в DOM через события change в #tb-scd-filters-root
+      // 1) Включаем is_active = true -> блок BETWEEN должен исчезнуть
+      scdRoot.dispatchEvent({ type: "change", target: { id: "tb-is-active-checkbox", checked: true } });
+      assert(templateBuilderState.filterIsActiveOnly === true &&
+        scdRoot.innerHTML.includes('id="tb-is-active-checkbox"') &&
+        !scdRoot.innerHTML.includes('id="tb-fact-date-select"'),
+        "При включении is_active = true блок BETWEEN факта DDS должен скрываться");
+
+      // 2) Снимаем is_active = true -> блок BETWEEN возвращается
+      scdRoot.dispatchEvent({ type: "change", target: { id: "tb-is-active-checkbox", checked: false } });
+      assert(scdRoot.innerHTML.includes('id="tb-is-active-checkbox"') &&
+        scdRoot.innerHTML.includes('id="tb-fact-date-select"'),
+        "При снятии is_active = true оба блока должны снова отображаться");
+
+      // 3) Выбираем BETWEEN -> блок is_active = true должен исчезнуть и сброситься
+      scdRoot.dispatchEvent({ type: "change", target: { id: "tb-fact-date-select", value: "trx_ts", dataset: { fromKey: "dds.core.trx_fact" } } });
+      assert(templateBuilderState.filterIsActiveOnly === false &&
+        templateBuilderState.factDateSliceColumns["dds.core.trx_fact"] === "trx_ts" &&
+        scdRoot.innerHTML.includes('id="tb-fact-date-select"') &&
+        !scdRoot.innerHTML.includes('id="tb-is-active-checkbox"'),
+        "При выборе BETWEEN чекбокс is_active = true должен пропадать");
+
+      // 4) Сбрасываем BETWEEN -> блок is_active = true возвращается
+      scdRoot.dispatchEvent({ type: "change", target: { id: "tb-fact-date-select", value: "", dataset: { fromKey: "dds.core.trx_fact" } } });
+      assert(scdRoot.innerHTML.includes('id="tb-is-active-checkbox"') &&
+        scdRoot.innerHTML.includes('id="tb-fact-date-select"'),
+        "При сбросе BETWEEN чекбокс is_active = true должен возвращаться");
+
+      // Проверяем переключение на витрину DM с report_date и взаимное скрытие report_date <-> is_active = true
+      clearBuilderTables();
+      addTableToBuilder({ db: "dm", schema: "core", table: "snap_mart" });
+      addTableToBuilder({ db: "dds", schema: "core", table: "acc_dim" });
+      assert(scdRoot.innerHTML.includes('id="tb-dm-report-date-checkbox"') &&
+        scdRoot.innerHTML.includes('id="tb-is-active-checkbox"') &&
+        !scdRoot.innerHTML.includes('id="tb-fact-date-select"'),
+        "Для витрины DM с report_date должны рендериться чекбоксы is_active и report_date без select факта DDS");
+
+      scdRoot.dispatchEvent({ type: "change", target: { id: "tb-dm-report-date-checkbox", checked: true } });
+      assert(templateBuilderState.enableDmReportDateSlice === true &&
+        !scdRoot.innerHTML.includes('id="tb-is-active-checkbox"'),
+        "При выборе DM report_date BETWEEN чекбокс is_active = true должен пропадать");
+
+      scdRoot.dispatchEvent({ type: "change", target: { id: "tb-dm-report-date-checkbox", checked: false } });
+      scdRoot.dispatchEvent({ type: "change", target: { id: "tb-is-active-checkbox", checked: true } });
+      assert(templateBuilderState.filterIsActiveOnly === true &&
+        !scdRoot.innerHTML.includes('id="tb-dm-report-date-checkbox"'),
+        "При выборе is_active = true чекбокс DM report_date BETWEEN должен пропадать");
+
+      // Проверяем блокировку is_active = true при включённом Timeline Slicing
+      clearBuilderTables();
+      window.catalogData.dds.core.acc_dim_2 = {
+        columns: [
+          { name: "account_id", type: "bigint" },
+          { name: "is_active", type: "boolean" },
+          { name: "is_deleted", type: "boolean" },
+          { name: "dwh_start_date", type: "timestamp without time zone" },
+          { name: "dwh_end_date", type: "timestamp without time zone" }
+        ]
+      };
+      addTableToBuilder({ db: "dds", schema: "core", table: "acc_dim" });
+      addTableToBuilder({ db: "dds", schema: "core", table: "acc_dim_2" });
+      templateBuilderState.enableTimelineSlicing = true;
+      templateBuilderState.notify();
+      assert(scdRoot.innerHTML.includes('id="tb-is-active-checkbox"') &&
+        scdRoot.innerHTML.includes("disabled") &&
+        scdRoot.innerHTML.includes("is-disabled"),
+        "При активном Timeline Slicing чекбокс is_active = true должен блокироваться");
+    } finally {
+      unsubUi();
+      document.getElementById = origGetById;
+      document.createElement = origCreateEl;
+    }
+
+    clearBuilderTables();
+
+    // 8. Быстрая кнопка на странице таблицы: старт генератора / прикрепление к последней таблице / состояния кнопки
+    clearBuilderTables();
+    toggleTemplateBuilder(false);
+    openOrAddTableToBuilder({ db: "dds", schema: "core", table: "trx_fact" });
+    assert(templateBuilderState.isOpen === true &&
+      templateBuilderState.selectedTables.length === 1 &&
+      templateBuilderState.baseTableKey === "dds.core.trx_fact",
+      "Первый вызов openOrAddTableToBuilder должен открыть конструктор и назначить таблицу базовой FROM");
+
+    openOrAddTableToBuilder({ db: "dds", schema: "core", table: "acc_dim" });
+    assert(templateBuilderState.selectedTables.length === 2 &&
+      templateBuilderState.userSelectedParents["dds.core.acc_dim"] === "dds.core.trx_fact",
+      "Второй вызов openOrAddTableToBuilder должен прикрепить таблицу к первой (последней добавленной)");
+
+    openOrAddTableToBuilder({ db: "dds", schema: "core", table: "acc_dim_2" });
+    assert(templateBuilderState.selectedTables.length === 3 &&
+      templateBuilderState.userSelectedParents["dds.core.acc_dim_2"] === "dds.core.acc_dim",
+      "Третий вызов openOrAddTableToBuilder должен прикрепить таблицу ко второй (последней добавленной) в графе");
+
+    toggleTemplateBuilder(false);
+    openOrAddTableToBuilder({ db: "dds", schema: "core", table: "acc_dim" });
+    assert(templateBuilderState.isOpen === true &&
+      templateBuilderState.selectedTables.length === 3 &&
+      templateBuilderState.userSelectedParents["dds.core.acc_dim"] === "dds.core.trx_fact",
+      "Повторный вызов по уже добавленной таблице должен открыть шторку без дублирования и перепривязки");
+
+    // Проверяем resolveTableInfoFromElement и syncTablePageBuilderButton на mock .table-view (слева от .col-filter)
+    clearBuilderTables();
+    toggleTemplateBuilder(false);
+    const mockColFilter = createMiniElement("div");
+    mockColFilter.className = "col-filter";
+    const mockActionsBox = createMiniElement("div");
+    mockActionsBox.className = "table-actions";
+    mockActionsBox.children.push(mockColFilter);
+    mockColFilter.parentElement = mockActionsBox;
+    let insertedBtn = null;
+    mockActionsBox.querySelector = (sel) => (sel === ".tb-table-action-btn" ? insertedBtn : null);
+    mockActionsBox.insertBefore = (node, ref) => {
+      insertedBtn = node;
+      node.parentNode = mockActionsBox;
+      node.parentElement = mockActionsBox;
+      const refIdx = ref ? mockActionsBox.children.indexOf(ref) : -1;
+      if (refIdx >= 0) mockActionsBox.children.splice(refIdx, 0, node);
+      else mockActionsBox.children.push(node);
+      return node;
+    };
+    const mockTableDiv = createMiniElement("div");
+    mockTableDiv.id = "dm-core-snap_mart";
+    mockTableDiv.querySelector = (sel) => {
+      if (sel === ".pane-cols .col-filter" || sel === ".col-filter") return mockColFilter;
+      if (sel === ".pane-cols .table-actions") return mockActionsBox;
+      return null;
+    };
+
+    const resolvedInfo = resolveTableInfoFromElement(mockTableDiv, window.catalogData);
+    assert(resolvedInfo && resolvedInfo.db === "dm" && resolvedInfo.schema === "core" && resolvedInfo.table === "snap_mart",
+      "resolveTableInfoFromElement должен корректно извлекать db/schema/table из id");
+
+    const btnEmpty = syncTablePageBuilderButton(mockTableDiv);
+    assert(btnEmpty &&
+      mockActionsBox.children[0] === btnEmpty &&
+      mockActionsBox.children[1] === mockColFilter &&
+      btnEmpty.innerHTML.includes("В генератор шаблонов") &&
+      !btnEmpty.classList.contains("tb-table-action-btn--append"),
+      "При пустом шаблоне кнопка должна вставляться слева от .col-filter и предлагать начать генератор шаблонов");
+
+    addTableToBuilder({ db: "dds", schema: "core", table: "trx_fact" });
+    addTableToBuilder({ db: "dds", schema: "core", table: "acc_dim" });
+    syncTablePageBuilderButton(mockTableDiv);
+    assert(btnEmpty.classList.contains("tb-table-action-btn--append") &&
+      btnEmpty.innerHTML.includes("+ В шаблон") &&
+      btnEmpty.innerHTML.includes("к acc_dim"),
+      "При наличии таблиц в шаблоне кнопка должна показывать прикрепление к последней таблице (acc_dim)");
+
+    btnEmpty.dispatchEvent({ type: "click", preventDefault: () => {}, stopPropagation: () => {} });
+    assert(templateBuilderState.isOpen === true &&
+      templateBuilderState.selectedTables.length === 3 &&
+      templateBuilderState.userSelectedParents["dm.core.snap_mart"] === "dds.core.acc_dim",
+      "Клик по кнопке должен открыть конструктор и прикрепить snap_mart к acc_dim");
+
+    syncTablePageBuilderButton(mockTableDiv);
+    assert(btnEmpty.classList.contains("tb-table-action-btn--added") &&
+      btnEmpty.innerHTML.includes("В шаблоне ✓"),
+      "После добавления таблицы кнопка должна перейти в состояние 'В шаблоне ✓'");
+
+    // 9. Скрытие шторки Генератора шаблонов при левом клике по таблице в боковой панели (#sidebar)
+    const mockSidebar = createMiniElement("div");
+    mockSidebar.id = "sidebar";
+    const origGetElByIdSidebar = document.getElementById;
+    document.getElementById = (id) => (id === "sidebar" ? mockSidebar : null);
+    try {
+      initTemplateBuilder();
+      toggleTemplateBuilder(true);
+      assert(templateBuilderState.isOpen === true && templateBuilderState.selectedTables.length === 3,
+        "Шторка должна быть открыта перед кликом по сайдбару");
+
+      // Клик по <summary> папки/схемы не должен закрывать шторку
+      const mockSummaryTarget = {
+        nodeType: 1,
+        closest: () => null
+      };
+      mockSidebar.dispatchEvent({ type: "click", button: 0, target: mockSummaryTarget });
+      assert(templateBuilderState.isOpen === true, "Клик по <summary> в сайдбаре не должен закрывать шторку");
+
+      // Левый клик по ссылке таблицы #tree a[href^='#'] должен скрывать шторку с сохранением черновика
+      const mockLinkTarget = {
+        nodeType: 1,
+        closest: (sel) => (sel.includes("#tree a") ? {
+          getAttribute: (a) => (a === "href" ? "#dds-core-acc_dim" : null),
+          dataset: {}
+        } : null)
+      };
+      mockSidebar.dispatchEvent({ type: "click", button: 0, target: mockLinkTarget });
+      assert(templateBuilderState.isOpen === false && templateBuilderState.selectedTables.length === 3,
+        "Левый клик по таблице в #tree должен скрывать шторку и сохранять добавленные таблицы");
+
+      // Левый клик по результату поиска .sidebar-dropdown-item тоже должен скрывать шторку
+      toggleTemplateBuilder(true);
+      const mockDropdownTarget = {
+        nodeType: 1,
+        closest: (sel) => (sel.includes(".sidebar-dropdown-item") ? {
+          getAttribute: () => null,
+          dataset: { href: "#dm-core-snap_mart" }
+        } : null)
+      };
+      mockSidebar.dispatchEvent({ type: "click", button: 0, target: mockDropdownTarget });
+      assert(templateBuilderState.isOpen === false && templateBuilderState.selectedTables.length === 3,
+        "Левый клик по таблице в .sidebar-dropdown-item должен скрывать шторку");
+    } finally {
+      document.getElementById = origGetElByIdSidebar;
+    }
+
+    clearBuilderTables();
+    toggleTemplateBuilder(false);
     delete window.catalogData;
   } finally {
     document.body = origBody;
@@ -315,6 +659,9 @@ function runTest() {
   console.log("✓ Ранжирование подсказок и сохранение alias. при дописывании работают корректно");
   console.log("✓ Интерактивное автодополнение (input -> ArrowDown -> Tab -> Escape) работает корректно");
   console.log("✓ Выбор конкретных полей в обычном режиме (без Timeline Slicing) генерирует точный SELECT");
+  console.log("✓ Состояние и действия SCD2-фильтров (is_active = true, дата факта DDS, report_date DM) работают корректно");
+  console.log("✓ Кнопка на странице таблицы (слева от поиска колонок: старт генератора / добавление к последней таблице) работает корректно");
+  console.log("✓ Левый клик по таблице в сайдбаре сворачивает шторку конструктора с сохранением черновика");
   console.log("✓ ВСЕ ПРОВЕРКИ АВТОДОПОЛНЕНИЯ И ВЫБОРА ПОЛЕЙ ПРОЙДЕНЫ");
   console.log("======================================================");
 }

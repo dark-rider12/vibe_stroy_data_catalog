@@ -1,4 +1,4 @@
-<div class="table-view" id="{{ unique_id }}">
+<div class="table-view" id="{{ unique_id }}" data-db="{{ db_name }}" data-schema="{{ schema_name }}" data-table="{{ table_name }}">
     <div class="breadcrumbs"> <b>{{ db_name }}</b> / {{ schema_name }} / {% if table_info.type in ('v', 'm') %}View{%
         elif db_name|lower == 'dm' %}Витрина{% else %}Таблица{% endif %} </div>
 
@@ -91,6 +91,7 @@
                 </svg>
                 Скопировать всю таблицу
             </button>
+            <button type="button" class="tb-table-action-btn" data-db="{{ db_name }}" data-schema="{{ schema_name }}" data-table="{{ table_name }}" title="Открыть Генератор шаблонов с таблицей {{ table_name }} (FROM)">В генератор шаблонов</button>
             <div class="col-filter" id="col-filter-{{ unique_id }}" title="Поиск по названию или описанию колонки (Ctrl+F)">
                 <svg class="col-filter-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
                     stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">

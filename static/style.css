@@ -1460,6 +1460,8 @@ body.sidebar-collapsed .search-header.compressed {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
 }
 
 .copy-btn {
@@ -6332,6 +6334,91 @@ path.ln-edge-line.ln-edge-stale {
     color: var(--accent-blue);
 }
 
+/* Кнопка запуска/добавления в Генератор шаблонов слева от поиска колонок (.col-filter) */
+.tb-table-action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 36px;
+    margin-left: auto;
+    padding: 0 12px;
+    background: var(--white);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text-dark);
+    font-family: 'Inter', -apple-system, sans-serif;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: border-color 0.18s ease, background-color 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.tb-table-action-btn + .col-filter {
+    margin-left: 0;
+}
+
+.tb-table-action-btn .tb-btn-icon {
+    width: 15px;
+    height: 15px;
+}
+
+.tb-table-action-btn:hover {
+    border-color: var(--accent-blue);
+    color: var(--accent-blue);
+    background: var(--row-hover);
+}
+
+.tb-table-action-btn:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 1px;
+}
+
+.tb-table-action-btn--append {
+    background: #eff6ff;
+    border-color: #bfdbfe;
+    color: #1d4ed8;
+}
+
+.tb-table-action-btn--append:hover {
+    background: #dbeafe;
+    border-color: var(--accent-blue);
+    color: var(--accent-blue);
+}
+
+.tb-table-action-target {
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--white);
+    border: 1px solid #bfdbfe;
+    color: var(--text-dark);
+    font-family: 'JetBrains Mono', Consolas, monospace;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.3;
+}
+
+.tb-table-action-btn--added {
+    background: #f0fdfa;
+    border-color: #99f6e4;
+    color: #0f766e;
+}
+
+.tb-table-action-btn--added .tb-btn-icon {
+    stroke: #0f766e;
+}
+
+.tb-table-action-btn--added:hover {
+    background: #ccfbf1;
+    border-color: #5eead4;
+    color: #0f766e;
+}
+
 /* Краевая зона приема при перетаскивании (когда панель закрыта) */
 .tb-edge-dropzone {
     position: fixed;
@@ -7011,6 +7098,92 @@ body.sidebar-collapsed .tb-drawer-header {
     border-radius: 3px;
     font-size: 10.5px;
     font-family: 'JetBrains Mono', monospace;
+}
+
+/* Опциональные фильтры историчности SCD2 (is_active = true, BETWEEN по дате факта / report_date) */
+.tb-scd-filters-root {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.tb-scd-filters-root.is-open {
+    display: flex;
+    animation: tbFadeSlideIn 0.2s ease-out;
+}
+
+.tb-scd-filter-card {
+    padding: 10px 12px;
+    background: var(--bg-main);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.tb-scd-filter-card.is-active {
+    background: var(--white);
+    border-color: var(--accent-blue);
+    box-shadow: 0 1px 4px rgba(0, 85, 255, 0.08);
+}
+
+.tb-scd-filter-card.is-disabled {
+    opacity: 0.65;
+}
+
+.tb-scd-filter-card.is-disabled .tb-checkbox-label,
+.tb-scd-filter-card.is-disabled .tb-checkbox {
+    cursor: not-allowed;
+}
+
+.tb-scd-code {
+    background: var(--border);
+    color: var(--text-dark);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 11.5px;
+    font-family: 'JetBrains Mono', Consolas, monospace;
+    font-weight: 600;
+}
+
+.tb-scd-filter-card.is-active .tb-scd-code {
+    background: var(--row-hover);
+    color: var(--accent-blue);
+}
+
+.tb-scd-card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.tb-scd-card-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-dark);
+}
+
+.tb-scd-select-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.tb-scd-select {
+    width: 100%;
+    max-width: 100%;
+    font-family: 'JetBrains Mono', Consolas, monospace;
+    font-size: 12px;
+}
+
+.tb-scd-hint--flush {
+    padding-left: 0;
+    margin-top: 7px;
 }
 
 /* Выбор конкретных полей для SELECT и Timeline Slicing */
