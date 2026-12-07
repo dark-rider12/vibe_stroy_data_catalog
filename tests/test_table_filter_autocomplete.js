@@ -33,6 +33,11 @@ import {
   generateTemplateSql,
   clearBuilderTables
 } from "../src/ui/templateBuilder.js";
+import {
+  setBuilderUiMode,
+  toggleSimpleSettings,
+  copyTemplateSql
+} from "../src/ui/templateBuilder.js";
 
 function assert(condition, message) {
   if (!condition) {
@@ -659,6 +664,215 @@ function runTest() {
       "Контейнер .tb-tl-attr-tables должен иметь overflow-y: auto");
     assert(attrBlockMatch && /flex-shrink\s*:\s*0/.test(attrBlockMatch[1]),
       "Блок таблицы .tb-tl-tbl-block должен иметь flex-shrink: 0, чтобы flex-колонка не сжимала строки чипов вместо прокрутки");
+
+    // 11. Проверка режима «Простой | Эксперт», авто-генерации SQL и закреплённого футера «Копировать SQL»
+    window.catalogData = {
+      dds: {
+        core: {
+          simple_fact: {
+            description: "Фактовая таблица для простого режима",
+            columns: [
+              { name: "account_id", type: "bigint", description: "Идентификатор счета" },
+              { name: "amount_amt", type: "numeric", description: "Сумма" }
+            ]
+          }
+        }
+      }
+    };
+
+    const makeFooterTestEl = (tag = "div", id = "") => {
+      const classes = new Set();
+      let rawHtml = "";
+      let childList = [];
+      const listeners = {};
+      const dataset = {};
+      const el = {
+        tagName: tag.toUpperCase(),
+        id,
+        dataset,
+        style: {},
+        children: childList,
+        attributes: {},
+        scrollIntoViewCalled: false,
+        classList: {
+          add: (...c) => c.forEach(x => x && classes.add(x)),
+          remove: (...c) => c.forEach(x => classes.delete(x)),
+          toggle: (c, f) => {
+            const on = typeof f === "boolean" ? f : !classes.has(c);
+            if (on) classes.add(c); else classes.delete(c);
+            return on;
+          },
+          contains: (c) => classes.has(c)
+        },
+        setAttribute(k, v) { this.attributes[k] = String(v); },
+        getAttribute(k) { return this.attributes[k] ?? null; },
+        appendChild(ch) { childList.push(ch); return ch; },
+        insertBefore(ch, ref) {
+          const idx = childList.indexOf(ref);
+          if (idx >= 0) childList.splice(idx, 0, ch);
+          else childList.push(ch);
+          return ch;
+        },
+        addEventListener(type, fn) {
+          listeners[type] = listeners[type] || [];
+          listeners[type].push(fn);
+        },
+        dispatchEvent(evt) {
+          for (const fn of (listeners[evt.type] || [])) fn(evt);
+        },
+        scrollIntoView() { this.scrollIntoViewCalled = true; },
+        get innerHTML() { return rawHtml; },
+        set innerHTML(val) {
+          rawHtml = String(val);
+          // Поддержка поиска кнопок режима после рендера toggleEl.innerHTML
+          if (rawHtml.includes("data-tb-mode=")) {
+            const matches = [...rawHtml.matchAll(/data-tb-mode="([^"]+)"/g)];
+            childList = matches.map(m => {
+              const btn = makeFooterTestEl("button");
+              btn.classList.add("tb-ui-mode-btn");
+              btn.dataset.tbMode = m[1];
+              btn.setAttribute("data-tb-mode", m[1]);
+              return btn;
+            });
+            this.children = childList;
+          }
+        },
+        querySelector(sel) {
+          if (sel === ".tb-drawer-header") return childList.find(c => c.classList.contains("tb-drawer-header")) || null;
+          if (sel === ".tb-header-actions") return childList.find(c => c.classList.contains("tb-header-actions")) || null;
+          if (sel === ".tb-settings-section") return childList.find(c => c.classList.contains("tb-settings-section")) || null;
+          if (sel === ".tb-settings-grid") return childList.find(c => c.classList.contains("tb-settings-grid")) || null;
+          return null;
+        },
+        querySelectorAll(sel) {
+          if (sel === ".tb-ui-mode-btn") {
+            return childList.filter(c => c.classList.contains("tb-ui-mode-btn"));
+          }
+          return [];
+        },
+        closest() { return null; }
+      };
+      return el;
+    };
+
+    const drawerEl = makeFooterTestEl("aside", "template-builder-drawer");
+    const headerEl = makeFooterTestEl("div");
+    headerEl.classList.add("tb-drawer-header");
+    const headerActionsEl = makeFooterTestEl("div");
+    headerActionsEl.classList.add("tb-header-actions");
+    headerEl.appendChild(headerActionsEl);
+
+    const settingsSectionEl = makeFooterTestEl("div");
+    settingsSectionEl.classList.add("tb-settings-section");
+    const settingsGridEl = makeFooterTestEl("div");
+    settingsGridEl.classList.add("tb-settings-grid");
+    settingsSectionEl.appendChild(settingsGridEl);
+
+    const listEl = makeFooterTestEl("div", "tb-tables-list");
+    const resultEl = makeFooterTestEl("div", "tb-result-container");
+    drawerEl.appendChild(headerEl);
+    drawerEl.appendChild(settingsSectionEl);
+
+    const origGetByIdF = document.getElementById;
+    const origQuerySelF = document.querySelector;
+    const origQueryAllF = document.querySelectorAll;
+    const origCreateElF = document.createElement;
+    const origClipboard = global.navigator?.clipboard;
+    const createdById = {
+      "template-builder-drawer": drawerEl,
+      "tb-tables-list": listEl,
+      "tb-result-container": resultEl
+    };
+    let copiedSqlText = "";
+
+    document.getElementById = (id) => {
+      if (createdById[id]) return createdById[id];
+      const allDynamic = [
+        ...headerEl.children,
+        ...settingsSectionEl.children,
+        ...drawerEl.children
+      ];
+      return allDynamic.find(x => x.id === id) || null;
+    };
+    document.querySelector = (sel) => {
+      if (sel === "#template-builder-drawer .tb-settings-grid") return settingsGridEl;
+      return origQuerySelF ? origQuerySelF.call(document, sel) : null;
+    };
+    document.querySelectorAll = (sel) => (origQueryAllF ? origQueryAllF.call(document, sel) : []);
+    document.createElement = (tag) => {
+      const node = makeFooterTestEl(tag);
+      const origAppend = drawerEl.appendChild.bind(drawerEl);
+      void origAppend;
+      return node;
+    };
+    if (!global.navigator) global.navigator = {};
+    global.navigator.clipboard = {
+      writeText: async (text) => { copiedSqlText = text; }
+    };
+
+    try {
+      clearBuilderTables();
+      setBuilderUiMode("simple");
+
+      assert(templateBuilderState.uiMode === "simple" && templateBuilderState.isSimpleSettingsExpanded === false,
+        "По умолчанию активен Простой режим со свёрнутыми дополнительными настройками");
+      assert(drawerEl.classList.contains("tb-mode--simple") && settingsSectionEl.classList.contains("tb-settings--empty-hidden"),
+        "Пустой конструктор в Простом режиме должен скрывать блок настроек");
+
+      // Добавление 1-й таблицы сразу авто-генерирует SQL и показывает закреплённый футер
+      addTableToBuilder({ db: "dds", schema: "core", table: "simple_fact" });
+      assert(templateBuilderState.generatedSql.includes("FROM dds.core.simple_fact"),
+        "Добавление таблицы должно автоматически формировать SQL-шаблон без ручного клика");
+
+      const footerEl = document.getElementById("tb-drawer-footer");
+      assert(footerEl && footerEl.classList.contains("is-visible"),
+        "Закреплённый нижний футер #tb-drawer-footer должен становиться видимым при добавлении таблицы");
+      assert(footerEl.innerHTML.includes("SQL готов") && footerEl.innerHTML.includes("tb-footer-copy-btn") && footerEl.innerHTML.includes("tb-footer-preview-btn"),
+        "Закреплённый футер должен показывать статус готовности, кнопку «Показать код ↓» и «Копировать SQL»");
+      assert(settingsSectionEl.classList.contains("tb-settings--collapsed"),
+        "Дополнительные настройки в Простом режиме должны быть свёрнуты по умолчанию");
+
+      // Копирование через футер без скролла
+      const mockCopyBtn = makeFooterTestEl("button", "tb-footer-copy-btn");
+      copyTemplateSql(mockCopyBtn);
+      assert(copiedSqlText.includes("FROM dds.core.simple_fact"),
+        "Кнопка «Копировать SQL» в футере должна копировать готовый SQL-шаблон");
+
+      // Разворачивание настроек в Простом режиме
+      toggleSimpleSettings(true);
+      assert(templateBuilderState.isSimpleSettingsExpanded === true && !settingsSectionEl.classList.contains("tb-settings--collapsed"),
+        "Клик по «Дополнительные настройки» должен разворачивать секцию настроек");
+
+      // Переключение в режим Эксперт через setBuilderUiMode и очистка
+      setBuilderUiMode("expert");
+      assert(drawerEl.classList.contains("tb-mode--expert") && !settingsSectionEl.classList.contains("tb-settings--collapsed"),
+        "Переключение в режим Эксперт должно сразу разворачивать панель настроек");
+
+      // В режиме выбора конкретных полей без отмеченных колонок SQL мягко очищается и футер подсказывает
+      setBuilderUiMode("simple");
+      setTimelineAttributeMode("selected");
+      assert(templateBuilderState.generatedSql === "",
+        "При выборе режима «Только выбранные поля» с 0 колонок SQL должен мягко очищаться");
+      assert(footerEl.innerHTML.includes("Отметьте поля для формирования SQL") && footerEl.innerHTML.includes("tb-footer-copy-btn--muted"),
+        "Футер должен подсказывать необходимость выбора полей без показа алерта");
+
+      removeTableFromBuilder("dds.core.simple_fact");
+      assert(!footerEl.classList.contains("is-visible") && settingsSectionEl.classList.contains("tb-settings--empty-hidden"),
+        "После удаления последней таблицы футер должен скрываться");
+      assert(templateBuilderState.uiMode === "simple",
+        "Выбранный пользователем режим интерфейса должен сохраняться при очистке/удалении таблиц");
+    } finally {
+      document.getElementById = origGetByIdF;
+      document.querySelector = origQuerySelF;
+      document.querySelectorAll = origQueryAllF;
+      document.createElement = origCreateElF;
+      if (origClipboard !== undefined) {
+        global.navigator.clipboard = origClipboard;
+      }
+      clearBuilderTables();
+      setBuilderUiMode("simple");
+      delete window.catalogData;
+    }
   } finally {
     document.body = origBody;
     document.createElement = origDocCreate;
@@ -674,6 +888,7 @@ function runTest() {
   console.log("✓ Кнопка на странице таблицы (слева от поиска колонок: старт генератора / добавление к последней таблице) работает корректно");
   console.log("✓ Левый клик по таблице в сайдбаре сворачивает шторку конструктора с сохранением черновика");
   console.log("✓ CSS-правила прокрутки списка таблиц в выборе полей (.tb-tl-attr-tables / .tb-tl-tbl-block) корректны");
+  console.log("✓ Режимы Простой | Эксперт, авто-генерация SQL и закреплённый футер «Копировать SQL» работают корректно");
   console.log("✓ ВСЕ ПРОВЕРКИ АВТОДОПОЛНЕНИЯ И ВЫБОРА ПОЛЕЙ ПРОЙДЕНЫ");
   console.log("======================================================");
 }

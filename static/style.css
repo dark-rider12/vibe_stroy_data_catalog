@@ -8877,6 +8877,356 @@ body.tb-dragging-active {
     background: var(--bg-main);
 }
 
+/* ============================================================================
+   РЕЖИМЫ ИНТЕРФЕЙСА (Простой | Эксперт) И ЗАКРЕПЛЁННЫЙ НИЖНИЙ ФУТЕР
+   ============================================================================ */
+
+.tb-drawer-header {
+    gap: 12px;
+}
+
+.tb-ui-mode-toggle {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    background: var(--bg-main);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    gap: 2px;
+    margin-left: auto;
+    flex-shrink: 0;
+}
+
+.tb-ui-mode-btn {
+    height: 26px;
+    padding: 0 11px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    font-family: 'Inter', sans-serif;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-gray);
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.tb-ui-mode-btn:hover {
+    color: var(--text-dark);
+}
+
+.tb-ui-mode-btn.active {
+    background: var(--white);
+    color: var(--accent-blue);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+/* Компактные карточки графа в Простом режиме */
+.tb-graph-card--simple {
+    width: 270px;
+}
+
+.tb-graph-card--simple .tb-graph-card-header {
+    border-bottom: none;
+    padding: 9px 11px 8px;
+}
+
+.tb-simple-base-badge {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 999px;
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+    color: var(--accent-blue);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.2px;
+    white-space: nowrap;
+}
+
+.tb-graph-desc {
+    margin-top: 2px;
+    font-size: 11.5px;
+    line-height: 1.38;
+    color: var(--text-gray);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+}
+
+.tb-graph-card--simple .tb-graph-card-body {
+    padding: 7px 11px 9px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.tb-simple-join-ok {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--text-gray);
+    line-height: 1.35;
+}
+
+.tb-simple-join-ok strong {
+    color: var(--text-dark);
+    font-weight: 600;
+    font-family: 'JetBrains Mono', Consolas, monospace;
+    font-size: 11px;
+}
+
+.tb-simple-join-check {
+    color: #059669;
+    font-weight: 700;
+    flex-shrink: 0;
+}
+
+.tb-simple-expert-link {
+    align-self: flex-start;
+    padding: 3px 0;
+    border: none;
+    background: transparent;
+    color: var(--accent-blue);
+    font-family: 'Inter', sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+    transition: color 0.15s ease;
+}
+
+.tb-simple-expert-link:hover {
+    color: #0044cc;
+    text-decoration: underline;
+}
+
+.tb-simple-filter-pill {
+    margin-top: 2px;
+    padding: 4px 7px;
+    border-radius: 5px;
+    background: var(--bg-main);
+    border: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--text-gray);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.tb-simple-filter-pill code {
+    font-family: 'JetBrains Mono', Consolas, monospace;
+    font-size: 10.5px;
+    color: var(--text-dark);
+}
+
+/* Сворачиваемая секция «Дополнительные настройки» в Простом режиме */
+.tb-settings-collapse-btn {
+    display: none;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 2px 0;
+    border: none;
+    background: transparent;
+    font-family: 'Inter', sans-serif;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-dark);
+    cursor: pointer;
+    text-align: left;
+}
+
+.tb-settings-collapse-btn.is-visible {
+    display: flex;
+}
+
+.tb-settings-collapse-btn.is-expanded {
+    margin-bottom: 12px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+}
+
+.tb-settings-collapse-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+.tb-settings-collapse-left svg {
+    color: var(--text-gray);
+    flex-shrink: 0;
+}
+
+.tb-settings-collapse-btn:hover .tb-settings-collapse-left,
+.tb-settings-collapse-btn:hover .tb-settings-collapse-left svg,
+.tb-settings-collapse-btn:hover .tb-settings-collapse-right {
+    color: var(--accent-blue);
+}
+
+.tb-settings-active-badge {
+    display: inline-flex;
+    align-items: center;
+    max-width: 320px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+    color: var(--accent-blue);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.tb-settings-collapse-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-gray);
+    flex-shrink: 0;
+}
+
+.tb-settings-chevron {
+    transition: transform 0.15s ease;
+}
+
+.tb-settings-collapse-btn.is-expanded .tb-settings-chevron {
+    transform: rotate(180deg);
+}
+
+.tb-settings-section.tb-settings--collapsible > .tb-section-title {
+    display: none;
+}
+
+.tb-settings-section.tb-settings--empty-hidden {
+    display: none;
+}
+
+.tb-settings-section.tb-settings--collapsed {
+    padding: 12px 16px;
+}
+
+.tb-settings-section.tb-settings--collapsed .tb-settings-grid {
+    display: none;
+}
+
+/* При активном sticky-футере скрываем дублирующую кнопку «Сгенерировать шаблон SQL» */
+.tb-has-sticky-footer .tb-generate-btn {
+    display: none;
+}
+
+/* Закреплённый нижний футер с кнопкой «Копировать SQL» без скролла */
+.tb-drawer-footer {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 28px;
+    background: var(--white);
+    border-top: 1px solid var(--border);
+    box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.05);
+    flex-shrink: 0;
+    z-index: 15;
+}
+
+.tb-drawer-footer.is-visible {
+    display: flex;
+}
+
+.tb-footer-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    font-size: 12.5px;
+    font-weight: 500;
+}
+
+.tb-footer-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.tb-footer-status--ready {
+    color: #065f46;
+}
+
+.tb-footer-status--ready .tb-footer-status-dot {
+    background: #10b981;
+}
+
+.tb-footer-status--warning {
+    color: #b45309;
+}
+
+.tb-footer-status--warning .tb-footer-status-dot {
+    background: #f59e0b;
+}
+
+.tb-footer-status-text {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.tb-footer-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+}
+
+.tb-footer-preview-btn {
+    height: 34px;
+    padding: 0 12px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--white);
+    font-family: 'Inter', sans-serif;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-dark);
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.tb-footer-preview-btn:hover {
+    border-color: var(--accent-blue);
+    color: var(--accent-blue);
+    background: #eff6ff;
+}
+
+.tb-footer-copy-btn {
+    height: 34px;
+    padding: 0 16px;
+    font-size: 13px;
+    font-weight: 600;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+}
+
+.tb-footer-copy-btn--muted {
+    opacity: 0.65;
+}
+
 
 
 

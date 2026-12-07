@@ -152,6 +152,10 @@
             <h3>Генератор шаблонов</h3>
             <span class="tb-count-pill" id="tb-table-count">0</span>
         </div>
+        <div class="tb-ui-mode-toggle" id="tb-ui-mode-toggle" role="tablist" aria-label="Режим интерфейса генератора">
+            <button type="button" class="tb-ui-mode-btn active" data-tb-mode="simple" aria-selected="true" title="Упрощённый режим: описание таблиц, базовые связи и быстрое копирование SQL">Простой</button>
+            <button type="button" class="tb-ui-mode-btn" data-tb-mode="expert" aria-selected="false" title="Экспертный режим: выбор родителя, источника связи, фильтры WHERE и все настройки">Эксперт</button>
+        </div>
         <div class="tb-header-actions">
             <button type="button" class="tb-clear-btn" onclick="clearBuilderTables()" title="Очистить все добавленные таблицы">Очистить</button>
             <button type="button" class="tb-close-btn" onclick="toggleTemplateBuilder(false)" title="Закрыть (Esc)">✕</button>
@@ -165,6 +169,7 @@
         <!-- Секция параметров генерации -->
         <div class="tb-settings-section">
             <div class="tb-section-title">Параметры скрипта</div>
+            <button type="button" class="tb-settings-collapse-btn" id="tb-settings-collapse-btn" aria-expanded="false"></button>
             <div class="tb-settings-grid">
                 <div class="tb-form-group">
                     <span class="tb-field-label" id="tb-join-type-label">Тип соединения по умолчанию:</span>
@@ -210,6 +215,8 @@
         <!-- Контейнер вывода результатов -->
         <div id="tb-result-container" class="tb-result-container" style="display: none;"></div>
     </div>
+
+    <div id="tb-drawer-footer" class="tb-drawer-footer"></div>
 </aside>
 
 <!-- Обучающее модальное окно: Timeline Slicing -->

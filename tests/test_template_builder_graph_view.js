@@ -505,6 +505,157 @@ function runTests() {
   console.log("  ✓ 6. Радиокнопки типа соединения по умолчанию (LEFT JOIN / JOIN) работают корректно");
 
   console.log("\n======================================================");
+  // 7. Проверка упрощённого режима (uiMode: "simple") vs Эксперт и обновлённой HTML-разметки шторки
+  const templateHtml = fs.readFileSync(path.resolve("templates/index.html"), "utf8");
+  assert(templateHtml.includes('id="tb-ui-mode-toggle"') && templateHtml.includes('data-tb-mode="simple"') && templateHtml.includes('data-tb-mode="expert"'),
+    "templates/index.html должен содержать переключатель режимов Простой | Эксперт");
+  assert(templateHtml.includes('id="tb-settings-collapse-btn"'),
+    "templates/index.html должен содержать кнопку сворачивания дополнительных настроек");
+  assert(templateHtml.includes('id="tb-drawer-footer"'),
+    "templates/index.html должен содержать закреплённый нижний футер шторки");
+
+  const simpleCatalogData = {
+    dds: {
+      core: {
+        trx_fact: { description: "Факт транзакций клиента за день", columns: [{ name: "account_id", type: "bigint" }] },
+        acc_dim: { description: "Справочник банковских счетов", columns: [{ name: "account_id", type: "bigint" }] },
+        unknown_tbl: { description: "Справочник без явных связей", columns: [{ name: "code_id", type: "text" }] },
+        bridge_target: { description: "Связана через мост", columns: [{ name: "client_id", type: "bigint" }] }
+      }
+    }
+  };
+  const simpleRoot = {
+    key: "dds.core.trx_fact",
+    table: { db: "dds", schema: "core", table: "trx_fact" },
+    alias: "tf",
+    isBase: true,
+    parentKey: null,
+    joinInfo: null,
+    children: [
+      {
+        key: "dds.core.acc_dim",
+        table: { db: "dds", schema: "core", table: "acc_dim" },
+        alias: "ad",
+        isBase: false,
+        parentKey: "dds.core.trx_fact",
+        children: [],
+        joinInfo: {
+          joinedWith: { db: "dds", schema: "core", table: "trx_fact" },
+          joinType: "LEFT JOIN",
+          condition: "tf.account_id = ad.account_id",
+          availableSources: [{ id: "m1", condition: "tf.account_id = ad.account_id", label: "✓ чистый ключ" }],
+          missingTables: [],
+          bridgeSuggestions: []
+        }
+      },
+      {
+        key: "dds.core.unknown_tbl",
+        table: { db: "dds", schema: "core", table: "unknown_tbl" },
+        alias: "ut",
+        isBase: false,
+        parentKey: "dds.core.trx_fact",
+        children: [],
+        joinInfo: {
+          joinedWith: { db: "dds", schema: "core", table: "trx_fact" },
+          joinType: "LEFT JOIN",
+          condition: "/* TODO: укажите условие */",
+          availableSources: [],
+          missingTables: [],
+          bridgeSuggestions: []
+        }
+      },
+      {
+        key: "dds.core.bridge_target",
+        table: { db: "dds", schema: "core", table: "bridge_target" },
+        alias: "bt",
+        isBase: false,
+        parentKey: "dds.core.trx_fact",
+        children: [],
+        joinInfo: {
+          joinedWith: { db: "dds", schema: "core", table: "trx_fact" },
+          joinType: "LEFT JOIN",
+          condition: "/* TODO: через мост */",
+          bridgeSuggestions: [{
+            bridgeTables: [{ db: "dds", schema: "core", table: "acc_client_bridge" }],
+            sourceMart: "dm.core.bridge_mart",
+            previewChain: "trx_fact → acc_client_bridge → bridge_target"
+          }],
+          missingTables: [],
+          availableSources: []
+        }
+      }
+    ]
+  };
+  const simpleTree = {
+    root: simpleRoot,
+    nodesByKey: new Map([
+      ["dds.core.trx_fact", simpleRoot],
+      ["dds.core.acc_dim", simpleRoot.children[0]],
+      ["dds.core.unknown_tbl", simpleRoot.children[1]],
+      ["dds.core.bridge_target", simpleRoot.children[2]]
+    ])
+  };
+  const simplePlan = {
+    allTables: [
+      simpleRoot.table,
+      simpleRoot.children[0].table,
+      simpleRoot.children[1].table,
+      simpleRoot.children[2].table
+    ],
+    joinPlan: []
+  };
+
+  let switchedToExpert = false;
+  const simpleGraphHolder = makeMockElement();
+  const expertBtnMock = makeMockElement({ id: "switch-to-expert-btn" });
+  simpleGraphHolder.childrenMap['button[data-action="switch-to-expert"]'] = [expertBtnMock];
+  renderGraphView(simpleGraphHolder, {
+    tables: simplePlan.allTables,
+    plan: simplePlan,
+    tree: simpleTree,
+    catalogData: simpleCatalogData,
+    state: {
+      uiMode: "simple",
+      baseTableKey: "dds.core.trx_fact",
+      userTableFilters: { "dds.core.acc_dim": "ad.is_active = true" }
+    },
+    viewTransform: { scale: 1, tx: 0, ty: 0, initialized: true },
+    onSwitchToExpert: () => { switchedToExpert = true; }
+  });
+
+  assert(simpleGraphHolder.innerHTML.includes("tb-graph-card--simple"),
+    "Простой режим должен рендерить компактные карточки tb-graph-card--simple");
+  assert(simpleGraphHolder.innerHTML.includes("tb-simple-base-badge") && simpleGraphHolder.innerHTML.includes("Основная"),
+    "Базовая карточка в простом режиме должна показывать бейдж «Основная»");
+  assert(simpleGraphHolder.innerHTML.includes("tb-graph-desc") && simpleGraphHolder.innerHTML.includes("Факт транзакций клиента за день"),
+    "Карточка в простом режиме должна показывать описание таблицы из catalogData");
+  assert(simpleGraphHolder.innerHTML.includes("tb-simple-join-ok") && simpleGraphHolder.innerHTML.includes("Связана с"),
+    "Успешно связанная таблица в простом режиме должна показывать понятную подпись связи");
+  assert(!simpleGraphHolder.innerHTML.includes("tb-graph-parent-select") && !simpleGraphHolder.innerHTML.includes("tb-graph-source-select"),
+    "В простом режиме сложные селекторы родителя и источника связи должны быть скрыты");
+  assert(simpleGraphHolder.innerHTML.includes("tb-simple-filter-pill") && simpleGraphHolder.innerHTML.includes("ad.is_active = true"),
+    "В простом режиме уже заданный фильтр должен отображаться компактной плашкой");
+  assert(simpleGraphHolder.innerHTML.includes("tb-btn-insert-bridge"),
+    "В простом режиме кнопка добавления промежуточной таблицы-моста должна оставаться доступной");
+  assert(simpleGraphHolder.innerHTML.includes('data-action="switch-to-expert"'),
+    "Для несвязанной таблицы в простом режиме должна отображаться кнопка перехода в режим Эксперт");
+
+  expertBtnMock.dispatchEvent("click", {});
+  assert(switchedToExpert === true,
+    "Клик по «Настроить связь вручную (Эксперт)» должен вызывать callback onSwitchToExpert");
+
+  const expertGraphHolder = makeMockElement();
+  renderGraphView(expertGraphHolder, {
+    tables: simplePlan.allTables,
+    plan: simplePlan,
+    tree: simpleTree,
+    catalogData: simpleCatalogData,
+    state: { uiMode: "expert", baseTableKey: "dds.core.trx_fact" },
+    viewTransform: { scale: 1, tx: 0, ty: 0, initialized: true }
+  });
+  assert(!expertGraphHolder.innerHTML.includes("tb-graph-card--simple") && expertGraphHolder.innerHTML.includes("tb-graph-condition-pill"),
+    "В режиме Эксперт должны рендериться полные карточки с условиями JOIN и селекторами");
+
   console.log("✓ ВСЕ ТЕСТЫ GRAPH VIEW УСПЕШНО ПРОЙДЕНЫ!");
   console.log("======================================================");
 }

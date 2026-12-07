@@ -51,6 +51,16 @@ function escapeHtml(str) {
     .replace(/'/g, "&#039;");
 }
 
+function getTableDescription(tableObj, catalogData) {
+  if (!tableObj || !catalogData) return "";
+  const dbData = catalogData[tableObj.db] || catalogData[tableObj.db?.toLowerCase()] || catalogData[tableObj.db?.toUpperCase()];
+  if (!dbData) return "";
+  const schemaData = dbData[tableObj.schema] || dbData[tableObj.schema?.toLowerCase()] || dbData[tableObj.schema?.toUpperCase()];
+  if (!schemaData) return "";
+  const tblData = schemaData[tableObj.table] || schemaData[tableObj.table?.toLowerCase()] || schemaData[tableObj.table?.toUpperCase()];
+  return typeof tblData?.description === "string" ? tblData.description.trim() : "";
+}
+
 /**
  * Находит все ключи узлов, являющихся потомками (дети, внуки и т.д.) для заданного узла,
  * чтобы исключить их из списка выбора родителя (защита от циклов).
@@ -81,6 +91,7 @@ function getDescendantKeys(nodeKey, nodesByKey) {
  */
 function renderGraphNodeBranch(node, context) {
   const { nodesByKey, baseKey, state, catalogData } = context;
+  const isSimpleMode = state?.uiMode === "simple";
   const key = node.key;
   const isBase = node.isBase || key === baseKey;
   const t = node.table;
@@ -90,6 +101,7 @@ function renderGraphNodeBranch(node, context) {
   const missingTables = planItem?.missingTables || [];
   const bridgeSuggestions = planItem?.bridgeSuggestions || [];
   const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+  const tableDesc = isSimpleMode ? getTableDescription(t, catalogData) : "";
 
   // Допустимые родители
   const invalidParents = getDescendantKeys(key, nodesByKey);
@@ -103,6 +115,8 @@ function renderGraphNodeBranch(node, context) {
   }
 
   const currentParentKey = node.parentKey || (planItem?.joinedWith ? getTableKey(planItem.joinedWith) : "");
+  const parentNode = currentParentKey ? nodesByKey.get(currentParentKey) : null;
+  const parentTableName = parentNode?.table?.table || planItem?.joinedWith?.table || "";
   const rawJoinType = (planItem?.joinType || "LEFT JOIN").toUpperCase();
   const joinTypeLabel = rawJoinType === "INNER JOIN" ? "JOIN" : rawJoinType;
   const activeCondition = (planItem?.condition || "").trim();
@@ -126,29 +140,78 @@ function renderGraphNodeBranch(node, context) {
     ? `${joinTypeLabel} · НЕТ ON`
     : (joinStatus === "warning" && condHasTodo ? `${joinTypeLabel} · МОСТ` : joinTypeLabel);
 
+  const renderBridgeAndMissingHtml = () => {
+    if (bridgeSuggestions.length > 0) {
+      return `
+          <div class="tb-graph-bridge-list">
+            ${bridgeSuggestions.map(b => {
+      const bridgeNames = b.bridgeTables.map(m => m.table).join(" → ");
+      const payloadJson = escapeHtml(JSON.stringify({
+        parentKey: currentParentKey,
+        childKey: key,
+        bridgeTables: b.bridgeTables.map(m => ({ db: m.db, schema: m.schema, table: m.table })),
+        sourceMart: b.sourceMart || null
+      }));
+      const martText = b.sourceMart
+        ? `из ${b.sourceMart}`
+        : (b.stepSources && b.stepSources.length > 0 ? `из ${b.stepSources[0]}` : "");
+      const tagTitle = martText ? `${b.previewChain} (${martText})` : b.previewChain;
+      return `
+                <div class="tb-graph-missing-row tb-graph-missing-row--bridge">
+                  <span class="tb-graph-missing-tag" title="${escapeHtml(tagTitle)}">⚠️ Через: ${escapeHtml(bridgeNames)}</span>
+                  <button type="button" class="tb-btn-add-missing tb-btn-add-missing--compact tb-btn-insert-bridge"
+                          data-bridge-payload="${payloadJson}"
+                          title="Вставить ${escapeHtml(bridgeNames)} между родителем и ${escapeHtml(t.table)}">
+                    + Добавить промежуточную таблицу
+                  </button>
+                </div>
+              `;
+    }).join("")}
+          </div>
+        `;
+    }
+    if (missingTables.length > 0) {
+      return `
+          <div class="tb-graph-missing-row tb-graph-missing-row--bridge">
+            <span class="tb-graph-missing-tag" title="В условии используется промежуточная таблица">⚠️ ${missingTables.map(m => m.table).join(", ")}</span>
+            <button type="button" class="tb-btn-add-missing tb-btn-add-missing--compact" 
+                    data-db="${escapeHtml(missingTables[0].db)}" data-schema="${escapeHtml(missingTables[0].schema)}" data-table="${escapeHtml(missingTables[0].table)}"
+                    data-parent-key="${escapeHtml(currentParentKey)}" data-child-key="${escapeHtml(key)}"
+                    data-source-mart="${escapeHtml(planItem?.sourceMart || '')}"
+                    title="Вставить ${escapeHtml(missingTables[0].table)} между родителем и ${escapeHtml(t.table)}">
+              + Добавить промежуточную таблицу
+            </button>
+          </div>
+        `;
+    }
+    return "";
+  };
+
   let html = `
     <div class="tb-graph-branch ${isBase ? 'tb-graph-branch--root' : ''}" data-branch-key="${escapeHtml(key)}">
       <div class="tb-graph-node-wrapper">
-        <div class="tb-graph-card ${isBase ? 'tb-graph-card--base' : ''} ${cardStatusClass}" 
+        <div class="tb-graph-card ${isBase ? 'tb-graph-card--base' : ''} ${isSimpleMode ? 'tb-graph-card--simple' : ''} ${cardStatusClass}" 
              id="tb-gnode-${escapeHtml(key.replace(/[^a-zA-Z0-9_]/g, '_'))}"
              data-key="${escapeHtml(key)}"
              data-table-name="${escapeHtml(t.table)}">
           
           ${!isBase ? `<div class="tb-graph-port tb-graph-port--top ${portStatusClass}" title="${escapeHtml(portTitle)}"></div>` : ''}
 
-          <div class="tb-graph-card-header" ${!isBase ? `draggable="true" data-drag-node-key="${escapeHtml(key)}" title="Потяните за шапку на другую карточку, чтобы перепривязать связь"` : ''}>
+          <div class="tb-graph-card-header" ${!isBase && !isSimpleMode ? `draggable="true" data-drag-node-key="${escapeHtml(key)}" title="Потяните за шапку на другую карточку, чтобы перепривязать связь"` : ''}>
             <div class="tb-graph-card-meta">
               <div class="tb-graph-card-left">
                 <span class="tb-layer-badge tb-layer-badge--${escapeHtml(layer)}">${escapeHtml(layer.toUpperCase())}</span>
-                <span class="tb-graph-schema">${escapeHtml(t.schema)}</span>
-                ${node.alias ? `<span class="tb-alias-pill" title="SQL-алиас">${escapeHtml(node.alias)}</span>` : ''}
+                ${isSimpleMode
+                  ? (isBase ? `<span class="tb-simple-base-badge" title="Основная таблица запроса (FROM)">Основная</span>` : '')
+                  : `<span class="tb-graph-schema">${escapeHtml(t.schema)}</span>${node.alias ? `<span class="tb-alias-pill" title="SQL-алиас">${escapeHtml(node.alias)}</span>` : ''}`}
               </div>
               <div class="tb-graph-card-right">
+                ${!isSimpleMode ? `
                 <button type="button" class="tb-btn-base ${isBase ? 'active' : ''}" 
                         data-action="set-base" data-key="${escapeHtml(key)}"
                         title="${isBase ? 'Базовая таблица (FROM)' : 'Сделать базовой таблицей (FROM)'}">
                   ${isBase ? '★ FROM' : 'Сделать FROM'}
-                </button>
+                </button>` : ''}
                 <button type="button" class="tb-btn-remove" 
                         data-action="remove-table" data-key="${escapeHtml(key)}"
                         title="Удалить из шаблона">
@@ -160,10 +223,50 @@ function renderGraphNodeBranch(node, context) {
               <strong class="tb-graph-table" title="${escapeHtml(t.db)}.${escapeHtml(t.schema)}.${escapeHtml(t.table)}">${escapeHtml(t.table)}</strong>
               ${joinStatus === "unresolved" ? `<span class="tb-join-status-badge tb-join-status-badge--error" title="Условие ON не найдено — скрипт без правки не запустится">Нет связи</span>` : (joinStatus === "warning" ? `<span class="tb-join-status-badge tb-join-status-badge--warning" title="Для запуска требуется промежуточная таблица">Нужен мост</span>` : '')}
             </div>
+            ${tableDesc ? `<div class="tb-graph-desc" title="${escapeHtml(tableDesc)}">${escapeHtml(tableDesc)}</div>` : ''}
           </div>
   `;
 
-  if (!isBase) {
+  if (isSimpleMode) {
+    const activeFilterText = (state?.userTableFilters?.[key] || "").trim();
+    const hasBridgeOrMissing = bridgeSuggestions.length > 0 || missingTables.length > 0;
+    const needsBody = !isBase || Boolean(activeFilterText);
+
+    if (needsBody) {
+      html += `<div class="tb-graph-card-body tb-graph-card-body--simple">`;
+      if (!isBase) {
+        if (joinStatus === "ok") {
+          html += `
+            <div class="tb-simple-join-ok" title="${escapeHtml(joinTypeLabel)} ON ${escapeHtml(activeCondition)}">
+              <span class="tb-simple-join-check" aria-hidden="true">✓</span>
+              <span>Связана${parentTableName ? ` с <strong>${escapeHtml(parentTableName)}</strong>` : ''}</span>
+            </div>
+          `;
+        } else if (joinStatus === "warning" && hasBridgeOrMissing) {
+          html += renderBridgeAndMissingHtml();
+        } else {
+          html += `
+            <div class="tb-graph-fallback-hint tb-graph-fallback-hint--error" role="alert">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+                <line x1="12" y1="9" x2="12" y2="13"></line>
+                <line x1="12" y1="17" x2="12.01" y2="17"></line>
+              </svg>
+              <span>Связь с таблицей автоматически не найдена</span>
+            </div>
+            ${hasBridgeOrMissing ? renderBridgeAndMissingHtml() : ''}
+            <button type="button" class="tb-simple-expert-link" data-action="switch-to-expert" data-key="${escapeHtml(key)}">
+              Настроить связь вручную (Эксперт) →
+            </button>
+          `;
+        }
+      }
+      if (activeFilterText) {
+        html += `<div class="tb-simple-filter-pill" title="${escapeHtml(activeFilterText)}">Фильтр: <code>${escapeHtml(activeFilterText)}</code></div>`;
+      }
+      html += `</div>`;
+    }
+  } else if (!isBase) {
     html += `
       <div class="tb-graph-card-body">
         ${activeCondition ? `
@@ -209,45 +312,7 @@ function renderGraphNodeBranch(node, context) {
           </div>
   ` : '')}
 
-        ${bridgeSuggestions.length > 0 ? `
-          <div class="tb-graph-bridge-list">
-            ${bridgeSuggestions.map(b => {
-      const bridgeNames = b.bridgeTables.map(m => m.table).join(" → ");
-      const payloadJson = escapeHtml(JSON.stringify({
-        parentKey: currentParentKey,
-        childKey: key,
-        bridgeTables: b.bridgeTables.map(m => ({ db: m.db, schema: m.schema, table: m.table })),
-        sourceMart: b.sourceMart || null
-      }));
-      const martText = b.sourceMart
-        ? `из ${b.sourceMart}`
-        : (b.stepSources && b.stepSources.length > 0 ? `из ${b.stepSources[0]}` : "");
-      const tagTitle = martText ? `${b.previewChain} (${martText})` : b.previewChain;
-      return `
-                <div class="tb-graph-missing-row tb-graph-missing-row--bridge">
-                  <span class="tb-graph-missing-tag" title="${escapeHtml(tagTitle)}">⚠️ Через: ${escapeHtml(bridgeNames)}</span>
-                  <button type="button" class="tb-btn-add-missing tb-btn-add-missing--compact tb-btn-insert-bridge"
-                          data-bridge-payload="${payloadJson}"
-                          title="Вставить ${escapeHtml(bridgeNames)} между родителем и ${escapeHtml(t.table)}">
-                    + Добавить промежуточную таблицу
-                  </button>
-                </div>
-              `;
-    }).join("")}
-          </div>
-        ` : (missingTables.length > 0 ? `
-          <div class="tb-graph-missing-row tb-graph-missing-row--bridge">
-            <span class="tb-graph-missing-tag" title="В условии используется промежуточная таблица">⚠️ ${missingTables.map(m => m.table).join(", ")}</span>
-            <button type="button" class="tb-btn-add-missing tb-btn-add-missing--compact" 
-                    data-db="${escapeHtml(missingTables[0].db)}" data-schema="${escapeHtml(missingTables[0].schema)}" data-table="${escapeHtml(missingTables[0].table)}"
-                    data-parent-key="${escapeHtml(currentParentKey)}" data-child-key="${escapeHtml(key)}"
-                    data-source-mart="${escapeHtml(planItem?.sourceMart || '')}"
-                    title="Вставить ${escapeHtml(missingTables[0].table)} между родителем и ${escapeHtml(t.table)}">
-              + Добавить промежуточную таблицу
-            </button>
-          </div>
-        ` : '')
-      }
+        ${renderBridgeAndMissingHtml()}
 
         ${renderTableFilterRow({ key, alias: node.alias, table: t, state, catalogData, compact: true }) || `
           <button type="button" class="tb-graph-filter-trigger" data-action="toggle-filter" data-key="${escapeHtml(key)}" title="Добавить WHERE-фильтр на эту таблицу">
@@ -315,7 +380,8 @@ export function renderGraphView(container, params) {
     onInsertBridge,
     onToggleFilter,
     onChangeFilter,
-    onClearFilter
+    onClearFilter,
+    onSwitchToExpert
   } = params;
 
   if (!tree || !tree.root) {
@@ -329,6 +395,10 @@ export function renderGraphView(container, params) {
 
   const { root, nodesByKey } = tree;
   const baseKey = state.baseTableKey;
+  const isSimpleMode = state?.uiMode === "simple";
+  const headerHintText = isSimpleMode
+    ? "Простой режим: перетащите таблицы из меню слева или добавьте их со страницы таблицы — связи подбираются автоматически."
+    : "Граф соединений: перетащите таблицу из сайдбара на карточку (или карточку за шапку на другую), чтобы прикрепить связь к нужному узлу.";
 
   let html = `
     <div class="tb-graph-view-container" id="tb-graph-view-container">
@@ -340,7 +410,7 @@ export function renderGraphView(container, params) {
           <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
           <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
         </svg>
-        <span>Граф соединений: перетащите таблицу из сайдбара на карточку (или карточку за шапку на другую), чтобы прикрепить связь к нужному узлу.</span>
+        <span>${headerHintText}</span>
       </div>
 
       <div class="tb-graph-stage">
@@ -393,7 +463,8 @@ export function renderGraphView(container, params) {
     onInsertBridge,
     onToggleFilter,
     onChangeFilter,
-    onClearFilter
+    onClearFilter,
+    onSwitchToExpert
   });
 
   // Инициализируем Pan & Zoom (аналогично Lineage)
@@ -524,7 +595,7 @@ function initGraphPanAndZoom(container, viewTransform) {
 }
 
 function attachGraphEvents(container, callbacks) {
-  const { tree, catalogData, onSetParent, onSetSource, onSetBase, onRemove, onAddMissing, onInsertBridge, onToggleFilter, onChangeFilter, onClearFilter } = callbacks;
+  const { tree, catalogData, onSetParent, onSetSource, onSetBase, onRemove, onAddMissing, onInsertBridge, onToggleFilter, onChangeFilter, onClearFilter, onSwitchToExpert } = callbacks;
 
   container.querySelectorAll(".tb-graph-parent-select").forEach(sel => {
     sel.addEventListener("change", () => {
@@ -553,6 +624,12 @@ function attachGraphEvents(container, callbacks) {
     btn.addEventListener("click", () => {
       const key = btn.getAttribute("data-key");
       if (onRemove) onRemove(key);
+    });
+  });
+
+  container.querySelectorAll('button[data-action="switch-to-expert"]').forEach(btn => {
+    btn.addEventListener("click", () => {
+      if (onSwitchToExpert) onSwitchToExpert();
     });
   });
 

@@ -25,8 +25,26 @@ import { renderGraphView, drawGraphEdges } from "./templateBuilderGraphView.js";
 // СОСТОЯНИЕ (State Store)
 // ============================================================================
 
+const TB_UI_MODE_STORAGE_KEY = "tb_ui_mode";
+
+function readInitialUiMode() {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      const saved = window.localStorage.getItem(TB_UI_MODE_STORAGE_KEY);
+      if (saved === "expert" || saved === "simple") {
+        return saved;
+      }
+    }
+  } catch {
+    // Игнорируем ограничения доступа к localStorage (file:// или private mode)
+  }
+  return "simple";
+}
+
 export const templateBuilderState = {
   isOpen: false,
+  uiMode: readInitialUiMode(), // "simple" | "expert"
+  isSimpleSettingsExpanded: false,
   selectedTables: [], // Array<{ db, schema, table, fullId }>
   baseTableKey: null, // tableKey главной таблицы (FROM)
   userSelectedSources: {}, // Map<tableKey, sourceId> - пользовательский выбор источника связи
@@ -174,12 +192,8 @@ export function addTableToBuilder(tableObj, options = {}) {
     showToast(`Таблица ${tableObj.table} добавлена в шаблон`, "success");
   }
 
-  // Если SQL уже был сгенерирован, обновляем его
-  if (templateBuilderState.generatedSql) {
-    generateTemplateSql();
-  } else {
-    templateBuilderState.notify();
-  }
+  // Автоматически обновляем SQL без прыжка скролла
+  syncSqlAndNotify();
 
   return true;
 }
@@ -252,10 +266,8 @@ export function removeTableFromBuilder(tableKey) {
     templateBuilderState.generatedSql = "";
     templateBuilderState.graphViewTransform = { scale: 1, tx: 0, ty: 0, initialized: false };
     templateBuilderState.notify();
-  } else if (templateBuilderState.generatedSql) {
-    generateTemplateSql({ scrollToResult: false });
   } else {
-    templateBuilderState.notify();
+    syncSqlAndNotify();
   }
 }
 
@@ -265,11 +277,7 @@ export function removeTableFromBuilder(tableKey) {
  */
 export function setBaseTable(tableKey) {
   templateBuilderState.baseTableKey = tableKey.toLowerCase();
-  if (templateBuilderState.generatedSql) {
-    generateTemplateSql();
-  } else {
-    templateBuilderState.notify();
-  }
+  syncSqlAndNotify();
 }
 
 /**
@@ -281,11 +289,7 @@ export function setTableJoinSource(tableKey, sourceId) {
   if (!tableKey) return;
   templateBuilderState.userSelectedSources[tableKey.toLowerCase()] = sourceId;
 
-  if (templateBuilderState.generatedSql) {
-    generateTemplateSql();
-  } else {
-    templateBuilderState.notify();
-  }
+  syncSqlAndNotify();
 }
 
 /**
@@ -309,11 +313,7 @@ export function setTableParent(tableKey, parentKey) {
     delete templateBuilderState.userSelectedSources[normKey];
   }
 
-  if (templateBuilderState.generatedSql) {
-    generateTemplateSql();
-  } else {
-    templateBuilderState.notify();
-  }
+  syncSqlAndNotify();
 }
 
 /**
@@ -372,11 +372,7 @@ export function insertIntermediateTables({ parentKey, childKey, bridgeTables = [
   const label = (addedNames.length > 0 ? addedNames : bridgeTables.map(b => b.table)).join(" → ");
   showToast(`Промежуточная таблица ${label} добавлена между родителем и текущей таблицей`, "success");
 
-  if (templateBuilderState.generatedSql) {
-    generateTemplateSql();
-  } else {
-    templateBuilderState.notify();
-  }
+  syncSqlAndNotify();
 
   return true;
 }
@@ -445,11 +441,7 @@ export function setTimelineAttributeMode(mode) {
   if (templateBuilderState.timelineAttributeMode === mode) return;
   templateBuilderState.timelineAttributeMode = mode;
 
-  if (templateBuilderState.generatedSql) {
-    generateTemplateSql({ scrollToResult: false });
-  } else {
-    templateBuilderState.notify();
-  }
+  syncSqlAndNotify();
 }
 
 /**
@@ -473,8 +465,8 @@ export function toggleTimelineColumn(tableKey, colName) {
     templateBuilderState.timelineSelectedColumns[normKey] = [...current, colName];
   }
 
-  if (templateBuilderState.generatedSql && templateBuilderState.timelineAttributeMode === "selected") {
-    generateTemplateSql({ scrollToResult: false });
+  if (templateBuilderState.timelineAttributeMode === "selected") {
+    syncSqlAndNotify();
   } else {
     templateBuilderState.notify();
   }
@@ -524,8 +516,8 @@ export function selectAllTimelineColumns(tableKey) {
     templateBuilderState.timelineSelectedColumns[normKey] = merged;
   }
 
-  if (templateBuilderState.generatedSql && templateBuilderState.timelineAttributeMode === "selected") {
-    generateTemplateSql({ scrollToResult: false });
+  if (templateBuilderState.timelineAttributeMode === "selected") {
+    syncSqlAndNotify();
   } else {
     templateBuilderState.notify();
   }
@@ -538,8 +530,8 @@ export function clearTimelineColumns(tableKey) {
   if (!tableKey) return;
   delete templateBuilderState.timelineSelectedColumns[tableKey.toLowerCase()];
 
-  if (templateBuilderState.generatedSql && templateBuilderState.timelineAttributeMode === "selected") {
-    generateTemplateSql({ scrollToResult: false });
+  if (templateBuilderState.timelineAttributeMode === "selected") {
+    syncSqlAndNotify();
   } else {
     templateBuilderState.notify();
   }
@@ -563,9 +555,76 @@ export function clearBuilderTables() {
   templateBuilderState.filterIsActiveOnly = false;
   templateBuilderState.factDateSliceColumns = {};
   templateBuilderState.enableDmReportDateSlice = false;
+  templateBuilderState.isSimpleSettingsExpanded = false;
   templateBuilderState.graphViewTransform = { scale: 1, tx: 0, ty: 0, initialized: false };
   templateBuilderState.generatedSql = "";
   templateBuilderState.notify();
+}
+
+/**
+ * Переключает режим отображения интерфейса конструктора: "simple" | "expert".
+ * @param {string} mode
+ */
+export function setBuilderUiMode(mode) {
+  if (mode !== "simple" && mode !== "expert") return;
+  if (templateBuilderState.uiMode === mode) return;
+  templateBuilderState.uiMode = mode;
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(TB_UI_MODE_STORAGE_KEY, mode);
+    }
+  } catch {
+    // Игнорируем ограничения доступа к localStorage
+  }
+  templateBuilderState.notify();
+}
+
+/**
+ * Сворачивает или разворачивает панель дополнительных настроек в простом режиме.
+ * @param {boolean} [forceState]
+ */
+export function toggleSimpleSettings(forceState) {
+  const next = typeof forceState === "boolean"
+    ? forceState
+    : !templateBuilderState.isSimpleSettingsExpanded;
+  templateBuilderState.isSimpleSettingsExpanded = next;
+  templateBuilderState.notify();
+}
+
+/**
+ * Плавно прокручивает содержимое конструктора к предпросмотру сгенерированного SQL.
+ */
+export function scrollToTemplateSqlPreview() {
+  if (!templateBuilderState.generatedSql && templateBuilderState.selectedTables.length > 0) {
+    generateTemplateSql({ scrollToResult: true });
+    return;
+  }
+  const previewEl = document.getElementById("tb-sql-preview") || document.getElementById("tb-result-container");
+  if (previewEl && typeof previewEl.scrollIntoView === "function") {
+    previewEl.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+/**
+ * Копирует сгенерированный SQL (или предварительно перегенерирует его, если таблица добавлена).
+ * @param {HTMLElement} [btn]
+ */
+export function copyTemplateSql(btn) {
+  if (!templateBuilderState.generatedSql && templateBuilderState.selectedTables.length > 0) {
+    generateTemplateSql({ scrollToResult: false });
+  }
+  const sql = templateBuilderState.generatedSql;
+  if (!sql) {
+    if (templateBuilderState.selectedTables.length > 0) {
+      if (templateBuilderState.uiMode === "simple" && !templateBuilderState.isSimpleSettingsExpanded) {
+        templateBuilderState.isSimpleSettingsExpanded = true;
+        templateBuilderState.notify();
+      }
+      generateTemplateSql({ scrollToResult: true });
+    }
+    return;
+  }
+  copyText(sql, btn);
 }
 
 /**
@@ -670,6 +729,17 @@ export function toggleTableFilterBox(tableKey, forceState) {
   }
 }
 
+function syncSqlAndNotify({ skipNotify = false } = {}) {
+  if (templateBuilderState.selectedTables.length > 0) {
+    generateTemplateSql({ scrollToResult: false, skipNotify });
+  } else {
+    templateBuilderState.generatedSql = "";
+    if (!skipNotify) {
+      templateBuilderState.notify();
+    }
+  }
+}
+
 /**
  * Обновляет WHERE-фильтр для указанной таблицы.
  */
@@ -687,17 +757,13 @@ export function setTableFilter(tableKey, value, opts = {}) {
 
   if (liveInput) {
     // При вводе текста не перерисовываем карточки таблиц, чтобы сохранить фокус и курсор в input
-    if (templateBuilderState.generatedSql) {
+    if (templateBuilderState.selectedTables.length > 0) {
       generateTemplateSql({ scrollToResult: false, skipNotify: true });
     }
     return;
   }
 
-  if (templateBuilderState.generatedSql) {
-    generateTemplateSql({ scrollToResult: false });
-  } else {
-    templateBuilderState.notify();
-  }
+  syncSqlAndNotify();
 }
 
 /**
@@ -709,11 +775,7 @@ export function clearTableFilter(tableKey) {
   delete templateBuilderState.userTableFilters[normKey];
   delete templateBuilderState.expandedFilterKeys[normKey];
 
-  if (templateBuilderState.generatedSql) {
-    generateTemplateSql({ scrollToResult: false });
-  } else {
-    templateBuilderState.notify();
-  }
+  syncSqlAndNotify();
 }
 
 /**
@@ -726,11 +788,7 @@ export function setFilterIsActiveOnly(enabled) {
     templateBuilderState.enableDmReportDateSlice = false;
     templateBuilderState.factDateSliceColumns = {};
   }
-  if (templateBuilderState.generatedSql) {
-    generateTemplateSql({ scrollToResult: false });
-  } else {
-    templateBuilderState.notify();
-  }
+  syncSqlAndNotify();
 }
 
 /**
@@ -747,11 +805,7 @@ export function setFactDateSliceColumn(tableKey, colName) {
   } else {
     delete templateBuilderState.factDateSliceColumns[normKey];
   }
-  if (templateBuilderState.generatedSql) {
-    generateTemplateSql({ scrollToResult: false });
-  } else {
-    templateBuilderState.notify();
-  }
+  syncSqlAndNotify();
 }
 
 /**
@@ -764,11 +818,7 @@ export function setDmReportDateSlice(enabled) {
     templateBuilderState.filterIsActiveOnly = false;
     templateBuilderState.factDateSliceColumns = {};
   }
-  if (templateBuilderState.generatedSql) {
-    generateTemplateSql({ scrollToResult: false });
-  } else {
-    templateBuilderState.notify();
-  }
+  syncSqlAndNotify();
 }
 
 /**
@@ -799,6 +849,7 @@ export function generateTemplateSql(opts = {}) {
         templateBuilderState.generatedSql = "";
         if (skipNotify) {
           renderOutput(document.getElementById("tb-result-container"));
+          syncDrawerStickyFooter();
         } else {
           templateBuilderState.notify();
         }
@@ -835,6 +886,7 @@ export function generateTemplateSql(opts = {}) {
   templateBuilderState.generatedSql = sql;
   if (skipNotify) {
     renderOutput(document.getElementById("tb-result-container"));
+    syncDrawerStickyFooter();
   } else {
     templateBuilderState.notify();
   }
@@ -1175,7 +1227,8 @@ export function renderTableList(container) {
     onInsertBridge: (payload) => insertIntermediateTables(payload),
     onToggleFilter: (tblKey) => toggleTableFilterBox(tblKey),
     onChangeFilter: (tblKey, val, isLive) => setTableFilter(tblKey, val, { liveInput: isLive }),
-    onClearFilter: (tblKey) => clearTableFilter(tblKey)
+    onClearFilter: (tblKey) => clearTableFilter(tblKey),
+    onSwitchToExpert: () => setBuilderUiMode("expert")
   };
 
   renderGraphView(viewContent, callbacks);
@@ -1768,6 +1821,252 @@ function renderTimelineAttributePanel(root) {
   renderTimelineAttributeList(root);
 }
 
+function getActiveSettingsSummary() {
+  const tags = [];
+  const catalogData = (typeof window !== "undefined" ? window.catalogData : null) || null;
+  const isSlicing = isTimelineSlicingActive(catalogData);
+
+  if (templateBuilderState.defaultJoinType === "JOIN") {
+    tags.push("INNER JOIN");
+  }
+  if (templateBuilderState.enableTimelineSlicing && canApplyTimelineSlicing(templateBuilderState.selectedTables, catalogData)) {
+    tags.push("Timeline Slicing");
+  }
+  if (!isSlicing && templateBuilderState.filterIsActiveOnly) {
+    tags.push("is_active = true");
+  }
+  if (!isSlicing && Object.values(templateBuilderState.factDateSliceColumns || {}).some(v => typeof v === "string" && v.trim())) {
+    tags.push("BETWEEN (факт)");
+  }
+  if (!isSlicing && templateBuilderState.enableDmReportDateSlice) {
+    tags.push("report_date BETWEEN");
+  }
+  if (templateBuilderState.timelineAttributeMode === "selected") {
+    const colCount = countSelectedBusinessColumns(templateBuilderState.selectedTables, catalogData, isSlicing);
+    tags.push(`Поля: ${colCount}`);
+  }
+
+  return { count: tags.length, summary: tags.join(" · ") };
+}
+
+function formatRuTableCount(n) {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${n} таблица`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${n} таблицы`;
+  return `${n} таблиц`;
+}
+
+function syncDrawerHeaderModeToggle() {
+  const drawer = document.getElementById("template-builder-drawer");
+  if (!drawer) return;
+  const header = typeof drawer.querySelector === "function"
+    ? drawer.querySelector(".tb-drawer-header")
+    : null;
+  if (!header) return;
+
+  let toggleEl = document.getElementById("tb-ui-mode-toggle");
+  if (!toggleEl && typeof document.createElement === "function") {
+    toggleEl = document.createElement("div");
+    toggleEl.id = "tb-ui-mode-toggle";
+    toggleEl.className = "tb-ui-mode-toggle";
+    toggleEl.setAttribute?.("role", "tablist");
+    toggleEl.setAttribute?.("aria-label", "Режим интерфейса генератора");
+    toggleEl.innerHTML = `
+      <button type="button" class="tb-ui-mode-btn" data-tb-mode="simple" title="Упрощённый режим: описание таблиц, базовые связи и быстрое копирование SQL">Простой</button>
+      <button type="button" class="tb-ui-mode-btn" data-tb-mode="expert" title="Экспертный режим: выбор родителя, источника связи, фильтры WHERE и все настройки">Эксперт</button>
+    `;
+    const headerActions = header.querySelector?.(".tb-header-actions");
+    if (headerActions && typeof header.insertBefore === "function") {
+      header.insertBefore(toggleEl, headerActions);
+    } else {
+      header.appendChild(toggleEl);
+    }
+  }
+
+  if (!toggleEl) return;
+
+  if (!toggleEl.dataset?.modeBound && typeof toggleEl.addEventListener === "function") {
+    if (toggleEl.dataset) toggleEl.dataset.modeBound = "1";
+    toggleEl.addEventListener("click", (e) => {
+      const btn = e.target?.closest?.(".tb-ui-mode-btn");
+      if (!btn) return;
+      const nextMode = btn.dataset?.tbMode || btn.getAttribute?.("data-tb-mode");
+      if (nextMode) {
+        setBuilderUiMode(nextMode);
+      }
+    });
+  }
+
+  const currentMode = templateBuilderState.uiMode === "expert" ? "expert" : "simple";
+  drawer.classList?.toggle("tb-mode--simple", currentMode === "simple");
+  drawer.classList?.toggle("tb-mode--expert", currentMode === "expert");
+
+  const buttons = toggleEl.querySelectorAll?.(".tb-ui-mode-btn") || [];
+  buttons.forEach((btn) => {
+    const btnMode = btn.dataset?.tbMode || btn.getAttribute?.("data-tb-mode");
+    const isActive = btnMode === currentMode;
+    btn.classList?.toggle("active", isActive);
+    btn.setAttribute?.("aria-selected", isActive ? "true" : "false");
+  });
+}
+
+function syncSettingsSectionCollapse() {
+  const drawer = document.getElementById("template-builder-drawer");
+  if (!drawer || typeof drawer.querySelector !== "function") return;
+  const settingsSection = drawer.querySelector(".tb-settings-section");
+  if (!settingsSection) return;
+
+  const isSimple = templateBuilderState.uiMode !== "expert";
+  const hasTables = templateBuilderState.selectedTables.length > 0;
+  let collapseBtn = document.getElementById("tb-settings-collapse-btn");
+
+  if (!collapseBtn && typeof document.createElement === "function") {
+    collapseBtn = document.createElement("button");
+    collapseBtn.type = "button";
+    collapseBtn.id = "tb-settings-collapse-btn";
+    collapseBtn.className = "tb-settings-collapse-btn";
+    const settingsGrid = settingsSection.querySelector?.(".tb-settings-grid");
+    if (settingsGrid && typeof settingsSection.insertBefore === "function") {
+      settingsSection.insertBefore(collapseBtn, settingsGrid);
+    } else {
+      settingsSection.appendChild(collapseBtn);
+    }
+  }
+
+  if (!collapseBtn) return;
+
+  if (!collapseBtn.dataset?.collapseBound && typeof collapseBtn.addEventListener === "function") {
+    if (collapseBtn.dataset) collapseBtn.dataset.collapseBound = "1";
+    collapseBtn.addEventListener("click", () => {
+      toggleSimpleSettings();
+    });
+  }
+
+  if (!isSimple) {
+    settingsSection.classList?.remove("tb-settings--collapsible", "tb-settings--collapsed", "tb-settings--empty-hidden");
+    collapseBtn.classList?.remove("is-visible");
+    return;
+  }
+
+  settingsSection.classList?.add("tb-settings--collapsible");
+  settingsSection.classList?.toggle("tb-settings--empty-hidden", !hasTables);
+  collapseBtn.classList?.toggle("is-visible", hasTables);
+  if (!hasTables) {
+    settingsSection.classList?.remove("tb-settings--collapsed");
+    return;
+  }
+
+  const isExpanded = !!templateBuilderState.isSimpleSettingsExpanded;
+  settingsSection.classList?.toggle("tb-settings--collapsed", !isExpanded);
+  collapseBtn.classList?.toggle("is-expanded", isExpanded);
+  collapseBtn.setAttribute?.("aria-expanded", isExpanded ? "true" : "false");
+
+  const { count, summary } = getActiveSettingsSummary();
+  const badgeHtml = count > 0
+    ? `<span class="tb-settings-active-badge" title="${escapeHtml(summary)}">${escapeHtml(summary)}</span>`
+    : "";
+  collapseBtn.innerHTML = `
+    <span class="tb-settings-collapse-left">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="12" cy="12" r="3"></circle>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+      </svg>
+      <span>Дополнительные настройки</span>
+      ${badgeHtml}
+    </span>
+    <span class="tb-settings-collapse-right">
+      <span>${isExpanded ? "Свернуть" : "Развернуть"}</span>
+      <svg class="tb-settings-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+        <polyline points="6 9 12 15 18 9"></polyline>
+      </svg>
+    </span>
+  `;
+}
+
+export function syncDrawerStickyFooter() {
+  const drawer = document.getElementById("template-builder-drawer");
+  if (!drawer) return;
+
+  drawer.classList?.add("tb-has-sticky-footer");
+
+  let footerEl = document.getElementById("tb-drawer-footer");
+  if (!footerEl && typeof document.createElement === "function") {
+    footerEl = document.createElement("div");
+    footerEl.id = "tb-drawer-footer";
+    footerEl.className = "tb-drawer-footer";
+    drawer.appendChild(footerEl);
+  }
+  if (!footerEl) return;
+
+  if (!footerEl.dataset?.footerBound && typeof footerEl.addEventListener === "function") {
+    if (footerEl.dataset) footerEl.dataset.footerBound = "1";
+    footerEl.addEventListener("click", (e) => {
+      const previewBtn = e.target?.closest?.("#tb-footer-preview-btn");
+      if (previewBtn) {
+        scrollToTemplateSqlPreview();
+        return;
+      }
+      const copyBtn = e.target?.closest?.("#tb-footer-copy-btn");
+      if (copyBtn) {
+        copyTemplateSql(copyBtn);
+      }
+    });
+  }
+
+  const count = templateBuilderState.selectedTables.length;
+  if (count === 0) {
+    footerEl.classList?.remove("is-visible");
+    footerEl.innerHTML = "";
+    return;
+  }
+
+  footerEl.classList?.add("is-visible");
+  const sql = templateBuilderState.generatedSql || "";
+  const catalogData = (typeof window !== "undefined" ? window.catalogData : null) || null;
+  const isSlicing = isTimelineSlicingActive(catalogData);
+  const isSelectedAttrMode = templateBuilderState.timelineAttributeMode === "selected";
+  const selectedColCount = isSelectedAttrMode
+    ? countSelectedBusinessColumns(templateBuilderState.selectedTables, catalogData, isSlicing)
+    : 0;
+  const needsColSelection = isSelectedAttrMode && selectedColCount === 0;
+  const hasTodo = sql.includes("/* TODO");
+
+  let statusClass = "tb-footer-status--ready";
+  let statusText = `✓ SQL готов · ${formatRuTableCount(count)}`;
+  if (needsColSelection) {
+    statusClass = "tb-footer-status--warning";
+    statusText = "Отметьте поля для формирования SQL";
+  } else if (hasTodo) {
+    statusClass = "tb-footer-status--warning";
+    statusText = "Есть несвязанные таблицы (TODO)";
+  }
+
+  const previewBtnHtml = sql
+    ? `<button type="button" class="tb-footer-preview-btn" id="tb-footer-preview-btn" title="Прокрутить к полному тексту SQL">Показать код ↓</button>`
+    : "";
+  const copyBtnClass = needsColSelection
+    ? "tb-action-btn tb-action-btn--primary tb-footer-copy-btn tb-footer-copy-btn--muted"
+    : "tb-action-btn tb-action-btn--primary tb-footer-copy-btn";
+
+  footerEl.innerHTML = `
+    <div class="tb-footer-status ${statusClass}">
+      <span class="tb-footer-status-dot"></span>
+      <span class="tb-footer-status-text">${escapeHtml(statusText)}</span>
+    </div>
+    <div class="tb-footer-actions">
+      ${previewBtnHtml}
+      <button type="button" class="${copyBtnClass}" id="tb-footer-copy-btn"${needsColSelection ? ' title="Отметьте хотя бы одно поле в настройках"' : ""}>
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+          <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+        </svg>
+        Копировать SQL
+      </button>
+    </div>
+  `;
+}
+
 export function updateBuilderUI() {
   const count = templateBuilderState.selectedTables.length;
   const countEl = document.getElementById("tb-table-count");
@@ -1787,6 +2086,8 @@ export function updateBuilderUI() {
     headerBadge.textContent = count > 0 ? count.toString() : "";
     headerBadge.style.display = count > 0 ? "inline-flex" : "none";
   }
+
+  syncDrawerHeaderModeToggle();
 
   const listContainer = document.getElementById("tb-tables-list");
   renderTableList(listContainer);
@@ -1823,6 +2124,8 @@ export function updateBuilderUI() {
     renderTimelineAttributePanel(tlAttrRoot);
   }
 
+  syncSettingsSectionCollapse();
+
   const joinTypeRadios = document.querySelectorAll('input[name="tb-join-type"]');
   joinTypeRadios.forEach((radio) => {
     radio.checked = radio.value === templateBuilderState.defaultJoinType;
@@ -1830,6 +2133,7 @@ export function updateBuilderUI() {
 
   const resultContainer = document.getElementById("tb-result-container");
   renderOutput(resultContainer);
+  syncDrawerStickyFooter();
 
   syncAllTablePageBuilderButtons();
 }
@@ -2015,11 +2319,7 @@ export function initTemplateBuilder() {
     radio.addEventListener("change", (e) => {
       if (!e.target.checked) return;
       templateBuilderState.defaultJoinType = e.target.value;
-      if (templateBuilderState.generatedSql) {
-        generateTemplateSql({ scrollToResult: false });
-      } else {
-        templateBuilderState.notify();
-      }
+      syncSqlAndNotify();
     });
   });
 
@@ -2027,11 +2327,7 @@ export function initTemplateBuilder() {
   if (timelineCheckbox) {
     timelineCheckbox.addEventListener("change", (e) => {
       templateBuilderState.enableTimelineSlicing = e.target.checked;
-      if (templateBuilderState.generatedSql) {
-        generateTemplateSql({ scrollToResult: false });
-      } else {
-        templateBuilderState.notify();
-      }
+      syncSqlAndNotify();
     });
   }
 
@@ -2187,10 +2483,9 @@ window.openOrAddTableToTemplateBuilder = function (db, schema, table) {
   return openOrAddTableToBuilder({ db, schema, table });
 };
 window.generateTemplateSql = generateTemplateSql;
+window.setBuilderUiMode = setBuilderUiMode;
+window.toggleSimpleSettings = toggleSimpleSettings;
+window.scrollToTemplateSqlPreview = scrollToTemplateSqlPreview;
 window.openTimelineSlicingHelpModal = openTimelineSlicingHelpModal;
 window.closeTimelineSlicingHelpModal = closeTimelineSlicingHelpModal;
-window.copyTemplateSql = function (btn) {
-  const sql = templateBuilderState.generatedSql;
-  if (!sql) return;
-  copyText(sql, btn);
-};
+window.copyTemplateSql = copyTemplateSql;
