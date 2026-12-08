@@ -6419,6 +6419,83 @@ path.ln-edge-line.ln-edge-stale {
     color: #0f766e;
 }
 
+/* Кнопка «Разобрать в конструктор» на вкладке «Скрипт» */
+.tb-parse-script-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 36px;
+    padding: 0 12px;
+    background: var(--white);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text-dark);
+    font-family: 'Inter', -apple-system, sans-serif;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: border-color 0.18s ease, background-color 0.18s ease, color 0.18s ease;
+}
+.tb-parse-script-btn:hover {
+    border-color: var(--accent-blue);
+    color: var(--accent-blue);
+    background: var(--row-hover);
+}
+.tb-parse-script-btn:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 1px;
+}
+/* Баннер-сводка об импорте SQL внутри шторки конструктора */
+.tb-import-banner {
+    margin: 0 16px 12px;
+    padding: 10px 12px;
+    background: #fffbeb;
+    border: 1px solid #fcd34d;
+    border-radius: 8px;
+    font-size: 12.5px;
+    color: #78350f;
+}
+.tb-import-banner-header {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 6px;
+    font-size: 13px;
+}
+.tb-import-banner-header svg {
+    flex-shrink: 0;
+    stroke: #b45309;
+}
+.tb-import-banner-header strong {
+    flex: 1;
+    color: #78350f;
+}
+.tb-import-banner-close {
+    background: none;
+    border: none;
+    cursor: pointer;
+    color: #b45309;
+    font-size: 13px;
+    padding: 0 2px;
+    line-height: 1;
+    border-radius: 4px;
+    transition: background 0.15s;
+}
+.tb-import-banner-close:hover {
+    background: #fef3c7;
+}
+.tb-import-banner-list {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+.tb-import-banner-item {
+    line-height: 1.45;
+}
 /* Краевая зона приема при перетаскивании (когда панель закрыта) */
 .tb-edge-dropzone {
     position: fixed;

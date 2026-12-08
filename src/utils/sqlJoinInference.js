@@ -1539,13 +1539,21 @@ export function findBridgeSuggestions(leftTable, rightTable, currentTables = [],
  * @param {object} options - параметры генерации
  * @returns {object} { fromTable, joinPlan, aliasMap, explanations }
  */
+function resolveCustomConditionTemplate(templateStr, aliasMap) {
+  if (!templateStr || !aliasMap) return "";
+  return templateStr.replace(/\{\{([^}]+)\}\}/g, (_, tblKey) => {
+    return aliasMap.get(String(tblKey).toLowerCase()) || tblKey;
+  });
+}
+
 export function buildJoinPlan(tables, options = {}) {
   const {
     catalogData,
     baseTableKey,
     defaultJoinType = "LEFT JOIN",
     userSelectedSources = null,
-    userSelectedParents = null
+    userSelectedParents = null,
+    userCustomConditions = null
   } = options;
 
   if (!tables || tables.length === 0) {
@@ -1614,6 +1622,23 @@ export function buildJoinPlan(tables, options = {}) {
         const targetKey = getTableKey(target);
         if (userSelectedParentKey && targetKey !== userSelectedParentKey) {
           continue;
+        }
+
+        const customSpec = userCustomConditions?.[candidateKey];
+        if (customSpec && customSpec.conditionTemplate && (!customSpec.parentKey || targetKey === customSpec.parentKey.toLowerCase())) {
+          candidateEdges.push({
+            target,
+            edge: {
+              strategy: "parsed_sql",
+              condition: customSpec.conditionTemplate,
+              isCustomTemplate: true,
+              isCleanKey: true,
+              sourceMart: null,
+              note: "Из разобранного SQL",
+              confidence: 1,
+              customJoinType: customSpec.joinType || null
+            }
+          });
         }
 
         let targetHasDirect = false;
@@ -1694,15 +1719,17 @@ export function buildJoinPlan(tables, options = {}) {
       // Считаем частоту паттернов условий для этой пары таблиц
       const patternFreqs = new Map();
       for (const item of candidateEdges) {
-        const pat = item.edge.isBridge
-          ? `bridge:${item.edge.bridgeInfo.bridgeTables.map(t => t.table).join("->")}`
-          : normalizeConditionPattern(
-              item.edge.condition,
-              item.edge.originalLeftAlias,
-              item.edge.originalRightAlias,
-              item.edge.originalLeftTable || item.target.table,
-              item.edge.originalRightTable || candidate.table
-            );
+        const pat = item.edge.isCustomTemplate
+          ? `custom:${item.edge.condition}`
+          : item.edge.isBridge
+            ? `bridge:${item.edge.bridgeInfo.bridgeTables.map(t => t.table).join("->")}`
+            : normalizeConditionPattern(
+                item.edge.condition,
+                item.edge.originalLeftAlias,
+                item.edge.originalRightAlias,
+                item.edge.originalLeftTable || item.target.table,
+                item.edge.originalRightTable || candidate.table
+              );
         item.pattern = pat;
         patternFreqs.set(pat, (patternFreqs.get(pat) || 0) + 1);
       }
@@ -1711,20 +1738,26 @@ export function buildJoinPlan(tables, options = {}) {
       for (let idx = 0; idx < candidateEdges.length; idx++) {
         const item = candidateEdges[idx];
         const freq = patternFreqs.get(item.pattern) || 1;
-        const missing = item.edge.isBridge
-          ? item.edge.bridgeInfo.bridgeTables
-          : findMissingTables(item.edge, item.target, candidate, tables, catalogData);
+        const missing = item.edge.isCustomTemplate
+          ? []
+          : item.edge.isBridge
+            ? item.edge.bridgeInfo.bridgeTables
+            : findMissingTables(item.edge, item.target, candidate, tables, catalogData);
 
-        let score = item.edge.isBridge
-          ? 5
-          : scoreEdge(item.edge, item.target, candidate, tables, freq, missing);
+        let score = item.edge.isCustomTemplate
+          ? 2000
+          : item.edge.isBridge
+            ? 5
+            : scoreEdge(item.edge, item.target, candidate, tables, freq, missing);
 
         if (item.edge.isCleanKey) {
           score += 25;
         }
 
         let sourceId;
-        if (item.edge.isBridge) {
+        if (item.edge.isCustomTemplate) {
+          sourceId = "custom";
+        } else if (item.edge.isBridge) {
           const bridgeKeyChain = item.edge.bridgeInfo.bridgeTables.map(t => t.fullKey).join("+");
           sourceId = `bridge:${item.edge.sourceMart || "graph"}:${bridgeKeyChain}`;
         } else {
@@ -1744,7 +1777,7 @@ export function buildJoinPlan(tables, options = {}) {
           (!item.edge.isBridge && userSelectedChoice === item.edge.sourceMart) ||
           (!item.edge.isBridge && item.edge.isCleanKey && userSelectedChoice === `${item.edge.sourceMart}:clean`)
         );
-        if (isUserMatch) {
+        if (isUserMatch || (item.edge.isCustomTemplate && !userSelectedChoice)) {
           score += 10000;
           item.isUserSelected = true;
         }
@@ -1797,14 +1830,16 @@ export function buildJoinPlan(tables, options = {}) {
       const parentAlias = aliasMap.get(getTableKey(bestConnection.target));
 
       // Адаптируем условие JOIN под актуальные алиасы запроса
-      const adaptedCondition = bestConnection.edge.isBridge
-        ? bestConnection.edge.condition
-        : adaptConditionAliases(
-            bestConnection.edge,
-            parentAlias,
-            targetAlias,
-            aliasMap
-          );
+      const adaptedCondition = bestConnection.edge.isCustomTemplate
+        ? resolveCustomConditionTemplate(bestConnection.edge.condition, aliasMap)
+        : bestConnection.edge.isBridge
+          ? bestConnection.edge.condition
+          : adaptConditionAliases(
+              bestConnection.edge,
+              parentAlias,
+              targetAlias,
+              aliasMap
+            );
 
       // Формируем чистый список доступных источников для UI
       const seenSources = new Set();
@@ -1815,7 +1850,9 @@ export function buildJoinPlan(tables, options = {}) {
         seenSources.add(item.id);
 
         let label = "";
-        if (item.edge.isBridge) {
+        if (item.edge.isCustomTemplate) {
+          label = "Из разобранного SQL";
+        } else if (item.edge.isBridge) {
           label = item.edge.note;
         } else if (item.edge.isCleanKey) {
           label = `${item.edge.sourceMart || item.edge.note} (чистый ключ)`;
@@ -1828,7 +1865,9 @@ export function buildJoinPlan(tables, options = {}) {
         }
 
         let statusTag = "";
-        if (item.edge.isBridge) {
+        if (item.edge.isCustomTemplate) {
+          statusTag = "✓ из SQL";
+        } else if (item.edge.isBridge) {
           statusTag = `⚠️ через ${item.edge.bridgeInfo.bridgeTables.map(m => m.table).join(", ")}`;
         } else if (item.edge.isCleanKey) {
           statusTag = item.frequency > 1 ? `✓ чистый ключ, ${item.frequency} витрин` : `✓ чистый ключ`;
@@ -1868,7 +1907,7 @@ export function buildJoinPlan(tables, options = {}) {
         joinedWith: bestConnection.target,
         joinedWithAlias: parentAlias,
         parentTableKey: getTableKey(bestConnection.target),
-        joinType: effectiveJoinType,
+        joinType: bestConnection.edge.customJoinType || effectiveJoinType,
         condition: adaptedCondition,
         sourceMart: bestConnection.edge.sourceMart || null,
         confidence: bestConnection.edge.confidence,
@@ -3059,6 +3098,7 @@ export function generateSqlTemplate(tables, options = {}) {
     defaultJoinType = "LEFT JOIN",
     userSelectedSources = null,
     userSelectedParents = null,
+    userCustomConditions = null,
     enableTimelineSlicing = false,
     timelineColumns = null,
     selectedColumns = null,
@@ -3087,7 +3127,8 @@ export function generateSqlTemplate(tables, options = {}) {
     baseTableKey,
     defaultJoinType,
     userSelectedSources,
-    userSelectedParents
+    userSelectedParents,
+    userCustomConditions
   });
 
   const customColumnsSpec = (selectedColumns && typeof selectedColumns === "object")

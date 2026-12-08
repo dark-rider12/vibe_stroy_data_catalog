@@ -155,6 +155,45 @@ def _normalize_foreign_tables(sql: str, db_name: str = "") -> str:
     return sql
 
 
+def _build_inventory_exists_filter(db_name: str, target_schemas: list[str] | None = None) -> tuple[str, tuple]:
+    """
+    Формирует SQL-условие EXISTS для отбора из public.sql_inventory только тех записей,
+    чьи целевые таблицы/представления реально существуют в текущей БД (pg_class + pg_namespace).
+    """
+    clean_tbl_expr = "btrim(lower(replace(COALESCE(i.target_table, ''), '\"', '')), '. ')"
+    parts_expr = f"string_to_array({clean_tbl_expr}, '.')"
+    len_expr = f"array_length({parts_expr}, 1)"
+    clean_schema_expr = "NULLIF(btrim(lower(replace(COALESCE(i.target_schema, ''), '\"', ''))), '')"
+    resolved_schema_expr = (
+        f"COALESCE({clean_schema_expr}, "
+        f"CASE WHEN {len_expr} >= 2 THEN ({parts_expr})[{len_expr} - 1] ELSE NULL END)"
+    )
+    resolved_table_expr = f"({parts_expr})[{len_expr}]"
+
+    if target_schemas:
+        nsp_filter = "n.nspname = ANY(%s)"
+        params: tuple = (db_name.lower(), list(target_schemas))
+    else:
+        nsp_filter = "n.nspname NOT IN ('information_schema', 'pg_catalog')"
+        params = (db_name.lower(),)
+
+    where_sql = f"""
+        NULLIF({clean_tbl_expr}, '') IS NOT NULL
+        AND ({len_expr} < 3 OR ({parts_expr})[{len_expr} - 2] = %s)
+        AND EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind IN ('r', 'v', 'm', 'p')
+              AND {nsp_filter}
+              AND lower(n.nspname) = {resolved_schema_expr}
+              AND lower(c.relname) = {resolved_table_expr}
+        )
+    """
+
+    return where_sql, params
+
+
 def load_sql_transformations(config: dict) -> list[dict]:
     """
     Загружает скрипты трансформации данных из двух источников:
@@ -185,15 +224,24 @@ def load_sql_transformations(config: dict) -> list[dict]:
             """)
             has_created_by = bool(cursor.fetchone())
 
-            cols = "target_schema, target_table, query_text, updated_at"
+            cols = "i.target_schema, i.target_table, i.query_text, i.updated_at"
             if has_created_by:
-                cols += ", created_by"
+                cols += ", i.created_by"
 
-            cursor.execute(f"""
+            where_sql, where_params = _build_inventory_exists_filter(
+                db_name,
+                config.get("schemas", []),
+            )
+
+            cursor.execute(
+                f"""
                 SELECT {cols}
-                FROM public.sql_inventory
-                ORDER BY updated_at DESC NULLS LAST
-            """)
+                FROM public.sql_inventory i
+                WHERE {where_sql}
+                ORDER BY i.updated_at DESC NULLS LAST
+                """,
+                where_params,
+            )
             rows = cursor.fetchall()
             print(f"   - [sql_inventory/{db_name}] Загружено {len(rows)} запросов")
             for row in rows:

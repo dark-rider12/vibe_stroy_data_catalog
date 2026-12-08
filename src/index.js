@@ -29,8 +29,8 @@ import {
   closeStaleModal,
 } from "./lineage/tableLineageStale.js";
 import { initAiObfuscator, toggleAiObfuscatorModal } from "./ui/aiObfuscatorModal.js";
-import { switchScriptMode, initEnhancedScript, toggleScriptRawMode } from "./utils/scriptTransform.js";
-import { initTemplateBuilder, toggleTemplateBuilder, clearBuilderTables, generateTemplateSql } from "./ui/templateBuilder.js";
+import { switchScriptMode, initEnhancedScript, toggleScriptRawMode, getCleanScriptText } from "./utils/scriptTransform.js";
+import { initTemplateBuilder, toggleTemplateBuilder, clearBuilderTables, generateTemplateSql, importSqlToTemplateBuilder, dismissImportBanner } from "./ui/templateBuilder.js";
 
 // Экспортируем данные и функции в глобальную область видимости,
 // так как они вызываются из inline-обработчиков в HTML (onclick, ondblclick и т.д.)
@@ -67,6 +67,19 @@ window.isStaleModeActive = isStaleModeActive;
 window.openStaleModal = openStaleModal;
 window.closeStaleModal = closeStaleModal;
 window.toggleAiObfuscatorModal = toggleAiObfuscatorModal;
+window.importSqlToTemplateBuilder = importSqlToTemplateBuilder;
+window.dismissImportBanner = dismissImportBanner;
+
+// Вспомогательная функция кнопки «Разобрать в конструктор» на вкладке «Скрипт»
+window._tbParseScriptBtn = function (uniqueId, dbName) {
+  const pre = document.getElementById("script-" + uniqueId);
+  if (!pre) return;
+  const code = pre.querySelector("code");
+  // getCleanScriptText: приоритет catalogData → dataset.rawScript → .line-code → textContent
+  const rawSql = getCleanScriptText(pre, code);
+  if (!rawSql || !rawSql.trim()) return;
+  importSqlToTemplateBuilder(rawSql, { contextDb: dbName });
+};
 
 // Инициализация приложения при загрузке DOM
 document.addEventListener("DOMContentLoaded", () => {

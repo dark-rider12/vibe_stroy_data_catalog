@@ -1,4 +1,4 @@
-# TEMPLATE_GENERATOR.md — Конструктор шаблонов витрин (Data Mart Prototype Builder)
+﻿# TEMPLATE_GENERATOR.md — Конструктор шаблонов витрин (Data Mart Prototype Builder)
 
 ## Назначение подсистемы
 
@@ -126,6 +126,68 @@
   * Шрифты: `Inter` для интерфейса, `JetBrains Mono` для блока вывода SQL.
   * Плавная CSS-анимация выдвижения шторки (`cubic-bezier(0.16, 1, 0.3, 1)`).
 
+
+### 5. Обратный разбор SQL-скрипта в граф (`src/utils/sqlToBuilderParser.js`)
+
+Режим **SQL → Граф** позволяет разобрать существующий скрипт витрины в интерактивное дерево конструктора за один клик, после чего визуально поправить таблицы, связи, фильтры или набор колонок и получить пересобранный SQL.
+
+#### Точка входа
+
+На вкладке **«Скрипт»** каждой не-ODS таблицы с реальным скриптом размещена кнопка **«Разобрать в конструктор»** (`.tb-parse-script-btn`). Кнопка не отображается для:
+* таблиц слоя `ods`;
+* таблиц с флагом `is_metadata_ddl` (системные метаданные без оригинального скрипта трансформации).
+
+Клик вызывает `window._tbParseScriptBtn(uniqueId, dbName)` → `importSqlToTemplateBuilder(rawSql, { contextDb })` → открывает шторку конструктора с заполненным состоянием.
+
+#### Получение текста скрипта
+
+Функция читает SQL через `getCleanScriptText(pre, code)` из `scriptTransform.js` по приоритету:
+1. `window.catalogData[db][schema][table].sql_script` — оригинальный текст из БД;
+2. `code.dataset.rawScript` — текст сохранённый до нумерации строк;
+3. `.line-code` элементы (Enhanced-режим с подсветкой синтаксиса);
+4. `code.textContent` — fallback.
+
+Это гарантирует отсутствие артефактов DOM (номеров строк, `<span>`-тегов подсветки синтаксиса).
+
+#### Парсер (`parseSqlToBuilderState`)
+
+**Поддерживаемые форматы:**
+* `SELECT ... FROM ... [JOIN ...]`
+* `CREATE [OR REPLACE] [UNLOGGED|TEMP] TABLE ... AS SELECT ...`
+* `INSERT INTO ... SELECT ...`
+* Вспомогательные операторы до/после (`DROP TABLE`, `TRUNCATE`, `SET`, `ANALYZE`, `COMMENT`) пропускаются автоматически.
+
+**Поддерживаемые JOIN:** `LEFT JOIN`, `JOIN` / `INNER JOIN`. `RIGHT JOIN` и `FULL JOIN` приводятся к `LEFT JOIN` с предупреждением. `CROSS JOIN` принимается без условия `ON`.
+
+**Неподдерживаемые конструкции (guard):** `WITH` (CTE), подзапросы `(SELECT ...)`, `GROUP BY`, `HAVING`, `UNION`/`INTERSECT`/`EXCEPT`, `LATERAL`, оконные функции `OVER (...)`. При их обнаружении показывается toast с причиной — текущее состояние конструктора не затрагивается.
+
+**Что извлекается из скрипта:**
+
+| Элемент скрипта | Куда попадает в состоянии конструктора |
+|---|---|
+| `FROM <таблица>` | `baseTableKey`, первая запись `selectedTables` |
+| `LEFT JOIN <таблица> ON ...` | `selectedTables`, `userSelectedParents` (родитель по алиасам в `ON`), `userCustomConditions` (шаблон условия `ON`), `userSelectedSources["custom"]` |
+| `WHERE <условие>` по одной таблице | `userTableFilters[tableKey]` |
+| `WHERE` с `OR` или по нескольким таблицам | `importWarnings` (не теряется молча) |
+| Явные колонки `alias.col` | `timelineSelectedColumns` (справочник для ручного переключения) |
+| `alias.*` или `SELECT *` | `timelineAttributeMode = "all"` |
+| Вычисляемые выражения в `SELECT` | `importWarnings` |
+| `RIGHT/FULL JOIN` | `importWarnings` + приведение к `LEFT JOIN` |
+
+**Режим выбора колонок** после импорта всегда выставляется в `"all"` — конструктор сразу генерирует рабочий SQL с `alias.*`. Разобранные колонки в `timelineSelectedColumns` доступны при ручном переключении в «Только выбранные поля».
+
+**Перемаппинг алиасов:** алиасы оригинального скрипта переписываются на алиасы конструктора (`generateTableAlias`) — и в шаблонах `ON`-условий, и в `WHERE`-фильтрах.
+
+**Таблицы `ext_*`:** `dds.ext_ods.table` → `ods.core.table`, `dm.ext_dds.table` → `dds.core.table` и т.д. — трансляция через `resolveTableInfo`, совпадает с поведением движка соединений.
+
+#### Баннер предупреждений (`#tb-import-banner`)
+
+Если при разборе есть предупреждения (пропущенные выражения, RIGHT JOIN, неизвестные таблицы), внутри шторки над графом показывается закрываемый янтарный баннер. Закрывается кнопкой `✕` → `window.dismissImportBanner()`.
+
+#### Ограничения MVP
+
+Скрипты с `GROUP BY`, `OVER()`, `UNION`, `WITH`, подзапросами не разбираются. Это скрипты с агрегацией, аналитикой или факториальной логикой, которые не имеют смысла как плоское дерево JOIN.
+
 ---
 
 ## Тестирование
@@ -151,6 +213,7 @@
   19. Автодополнение колонок таблицы в поле `WHERE` по `Tab` и отображение панели выбора полей при выключенном `Timeline Slicing` (`tests/test_table_filter_autocomplete.js`).
   20. Опциональный фильтр `is_active = true` для DDS SCD2-измерений и срезы `BETWEEN dwh_start_date AND dwh_end_date` по полю `date`/`timestamp` факта DDS или `report_date` витрины `dm`.
   21. Режимы `Простой | Эксперт` (компактные карточки графа с описанием, сворачиваемые настройки, переключение по клику в Эксперт), авто-генерация SQL и закреплённый футер с кнопкой `Копировать SQL` (`tests/test_template_builder_graph_view.js`, `tests/test_table_filter_autocomplete.js`).
+  22. Обратный разбор плоских SQL-скриптов в состояние конструктора (`parseSqlToBuilderState`): снятие DDL/DML-обёртки, guard неподдерживаемых конструкций, разбор `FROM`/`JOIN`/`WHERE`/`SELECT`, перемаппинг алиасов, `userCustomConditions`, предупреждения импорта (`tests/test_sql_to_builder_parser.js`).
 
 ---
 

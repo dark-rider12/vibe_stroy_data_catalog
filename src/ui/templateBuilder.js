@@ -18,6 +18,7 @@ import {
   getScdFilterCapabilities,
   TECHNICAL_COLUMN_NAMES
 } from "../utils/sqlJoinInference.js";
+import { parseSqlToBuilderState } from "../utils/sqlToBuilderParser.js";
 import { copyText } from "../utils/helpers.js";
 import { renderGraphView, drawGraphEdges } from "./templateBuilderGraphView.js";
 
@@ -61,6 +62,8 @@ export const templateBuilderState = {
   filterIsActiveOnly: false, // Добавлять is_active = true для таблиц-измерений DDS (SCD2)
   factDateSliceColumns: {}, // Map<fromTableKey, columnName> - выбранное поле даты факта DDS для BETWEEN
   enableDmReportDateSlice: false, // Добавлять report_date BETWEEN dwh_start_date AND dwh_end_date для витрин DM
+  userCustomConditions: {}, // Map<tableKey, { parentKey, joinType, conditionTemplate }> — ON-условия из импортированного SQL
+  importWarnings: null, // Array<string> | null — предупреждения последнего импорта SQL
   generatedSql: "",
   listeners: new Set(),
 
@@ -555,6 +558,8 @@ export function clearBuilderTables() {
   templateBuilderState.filterIsActiveOnly = false;
   templateBuilderState.factDateSliceColumns = {};
   templateBuilderState.enableDmReportDateSlice = false;
+  templateBuilderState.userCustomConditions = {};
+  templateBuilderState.importWarnings = null;
   templateBuilderState.isSimpleSettingsExpanded = false;
   templateBuilderState.graphViewTransform = { scale: 1, tx: 0, ty: 0, initialized: false };
   templateBuilderState.generatedSql = "";
@@ -874,6 +879,7 @@ export function generateTemplateSql(opts = {}) {
     defaultJoinType: templateBuilderState.defaultJoinType,
     userSelectedSources: templateBuilderState.userSelectedSources,
     userSelectedParents: templateBuilderState.userSelectedParents,
+    userCustomConditions: templateBuilderState.userCustomConditions,
     enableTimelineSlicing: templateBuilderState.enableTimelineSlicing,
     timelineColumns: isSelectedAttrMode ? templateBuilderState.timelineSelectedColumns : null,
     selectedColumns: isSelectedAttrMode ? templateBuilderState.timelineSelectedColumns : null,
@@ -899,6 +905,117 @@ export function generateTemplateSql(opts = {}) {
         previewEl.scrollIntoView({ behavior: "smooth", block: "start" });
       }
     }, 50);
+  }
+}
+
+// ============================================================================
+// ИМПОРТ SQL В КОНСТРУКТОР (SQL → Граф)
+// ============================================================================
+
+/**
+ * Разбирает существующий SQL-скрипт витрины в состояние конструктора и открывает шторку.
+ * @param {string} rawSql — исходный текст скрипта (может содержать CTAS/INSERT/SELECT)
+ * @param {object} [options] — { contextDb?: string }
+ */
+export function importSqlToTemplateBuilder(rawSql, options = {}) {
+  const catalogData = (typeof window !== "undefined" ? window.catalogData : null) || null;
+  const result = parseSqlToBuilderState(rawSql, catalogData, options);
+
+  if (!result.ok) {
+    const features = result.unsupportedFeatures?.length
+      ? `\n• ${result.unsupportedFeatures.join("\n• ")}`
+      : "";
+    showToast(`Нельзя разобрать скрипт: ${result.reason}${features}`, "warning");
+    return false;
+  }
+
+  const patch = result.statePatch;
+
+  // Сбрасываем текущее состояние и применяем патч
+  templateBuilderState.selectedTables = patch.selectedTables || [];
+  templateBuilderState.baseTableKey = patch.baseTableKey || null;
+  templateBuilderState.defaultJoinType = patch.defaultJoinType || "LEFT JOIN";
+  templateBuilderState.userSelectedParents = patch.userSelectedParents || {};
+  templateBuilderState.userSelectedSources = patch.userSelectedSources || {};
+  templateBuilderState.userCustomConditions = patch.userCustomConditions || {};
+  templateBuilderState.userTableFilters = patch.userTableFilters || {};
+  // Режим выбора колонок: сбрасываем в "all" после импорта — парсер фиксирует колонки
+  // как справочник (timelineSelectedColumns), но пользователь сам решит нужен ли selected-режим.
+  // Оставить "selected" небезопасно: если колонки не найдены в каталоге → count=0 → SQL не генерируется.
+  templateBuilderState.timelineAttributeMode = "all";
+  templateBuilderState.timelineSelectedColumns = patch.timelineSelectedColumns || {};
+
+  // Сбрасываем производные состояния
+  templateBuilderState.expandedFilterKeys = {};
+  templateBuilderState.enableTimelineSlicing = false;
+  templateBuilderState.timelineColumnFilter = "";
+  templateBuilderState.timelineCollapsedTables = {};
+  templateBuilderState.filterIsActiveOnly = false;
+  templateBuilderState.factDateSliceColumns = {};
+  templateBuilderState.enableDmReportDateSlice = false;
+  templateBuilderState.graphViewTransform = { scale: 1, tx: 0, ty: 0, initialized: false };
+
+  // Сохраняем предупреждения импорта для показа баннера
+  templateBuilderState.importWarnings = (result.warnings && result.warnings.length > 0)
+    ? result.warnings
+    : null;
+
+  toggleTemplateBuilder(true);
+  syncSqlAndNotify();
+
+  return true;
+}
+
+/**
+ * Закрывает баннер отчёта об импорте.
+ */
+export function dismissImportBanner() {
+  templateBuilderState.importWarnings = null;
+  const banner = document.getElementById("tb-import-banner");
+  if (banner) banner.remove();
+}
+
+/**
+ * Рендерит или скрывает баннер-сводку об импорте SQL внутри шторки конструктора.
+ */
+function renderImportBanner(drawerEl) {
+  if (!drawerEl) return;
+
+  const existing = document.getElementById("tb-import-banner");
+  const warnings = templateBuilderState.importWarnings;
+
+  if (!warnings) {
+    if (existing) existing.remove();
+    return;
+  }
+
+  const listHtml = warnings
+    .map(w => `<li class="tb-import-banner-item">${escapeHtml(w)}</li>`)
+    .join("");
+
+  const html = `
+    <div id="tb-import-banner" class="tb-import-banner" role="alert">
+      <div class="tb-import-banner-header">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2">
+          <circle cx="12" cy="12" r="10"></circle>
+          <line x1="12" y1="8" x2="12" y2="12"></line>
+          <line x1="12" y1="16" x2="12.01" y2="16"></line>
+        </svg>
+        <strong>Скрипт разобран — проверьте предупреждения</strong>
+        <button type="button" class="tb-import-banner-close" onclick="window.dismissImportBanner()" title="Закрыть">✕</button>
+      </div>
+      <ul class="tb-import-banner-list">${listHtml}</ul>
+    </div>
+  `;
+
+  if (existing) {
+    existing.outerHTML = html;
+  } else {
+    // Вставляем перед списком таблиц
+    const listContainer = drawerEl.querySelector("#tb-tables-list");
+    if (listContainer) {
+      listContainer.insertAdjacentHTML("beforebegin", html);
+    }
   }
 }
 
@@ -1190,7 +1307,8 @@ export function renderTableList(container) {
     baseTableKey: templateBuilderState.baseTableKey,
     defaultJoinType: templateBuilderState.defaultJoinType,
     userSelectedSources: templateBuilderState.userSelectedSources,
-    userSelectedParents: templateBuilderState.userSelectedParents
+    userSelectedParents: templateBuilderState.userSelectedParents,
+    userCustomConditions: templateBuilderState.userCustomConditions
   });
 
   const tree = buildHierarchyTree(plan.fromTable, plan.joinPlan, plan.aliasMap);
@@ -2135,6 +2253,9 @@ export function updateBuilderUI() {
   renderOutput(resultContainer);
   syncDrawerStickyFooter();
 
+  const drawer = document.getElementById("template-builder-drawer");
+  renderImportBanner(drawer);
+
   syncAllTablePageBuilderButtons();
 }
 
@@ -2427,7 +2548,7 @@ export function initTemplateBuilder() {
     }
 
     // 2. Если клик по кнопке в шапке или на странице таблицы (у них собственный обработчик)
-    if (e.target.closest("#tb-header-toggle-btn") || e.target.closest(".tb-table-action-btn")) return;
+    if (e.target.closest("#tb-header-toggle-btn") || e.target.closest(".tb-table-action-btn") || e.target.closest(".tb-parse-script-btn")) return;
 
     // 3. Если клик по тосту или краевой зоне
     if (e.target.closest(".tb-toast") || e.target.closest("#tb-edge-dropzone")) return;
@@ -2489,3 +2610,5 @@ window.scrollToTemplateSqlPreview = scrollToTemplateSqlPreview;
 window.openTimelineSlicingHelpModal = openTimelineSlicingHelpModal;
 window.closeTimelineSlicingHelpModal = closeTimelineSlicingHelpModal;
 window.copyTemplateSql = copyTemplateSql;
+window.importSqlToTemplateBuilder = importSqlToTemplateBuilder;
+window.dismissImportBanner = dismissImportBanner;

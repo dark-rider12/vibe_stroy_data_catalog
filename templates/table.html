@@ -204,6 +204,20 @@
                     </svg>
                     Копировать скрипт
                 </button>
+                {% if not table_info.is_metadata_ddl and table_info.sql_script and db_name != 'ods' %}
+                <button type="button"
+                        class="tb-parse-script-btn"
+                        id="tb-parse-script-btn-{{ unique_id }}"
+                        data-unique-id="{{ unique_id }}"
+                        data-db="{{ db_name }}"
+                        onclick="window._tbParseScriptBtn('{{ unique_id }}', '{{ db_name }}')"
+                        title="Разобрать этот скрипт в Генератор шаблонов для визуальной правки таблиц, связей и фильтров">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+                    </svg>
+                    Разобрать в конструктор
+                </button>
+                {% endif %}
                 {% if table_info.type != 'v' and table_info.type != 'm' and table_info.sql_script %}
                 <div class="script-mode-switch" id="script-mode-switch-{{ unique_id }}" data-unique-id="{{ unique_id }}" data-db="{{ db_name }}" data-schema="{{ schema_name }}" data-table="{{ table_name }}">
                     <button type="button" class="script-mode-btn active" data-mode="dev" onclick="switchScriptMode('{{ unique_id }}', 'dev', this)">Dev (CTAS)</button>
