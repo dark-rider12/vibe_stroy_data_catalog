@@ -460,6 +460,130 @@ function stripTrailingColumnAlias(itemTokens) {
 }
 
 /**
+ * Отделяет хвостовой алиас элемента SELECT от токенов самого выражения.
+ * @param {Array} itemTokens
+ * @returns {{ core: Array, alias: string|null }}
+ */
+function extractSelectColumnAlias(itemTokens) {
+  const len = itemTokens.length;
+  if (len >= 3 &&
+      itemTokens[len - 2].kind === "word" &&
+      itemTokens[len - 2].lower === "as" &&
+      itemTokens[len - 1].kind === "word" &&
+      !itemTokens[len - 1].quoted) {
+    return { core: itemTokens.slice(0, len - 2), alias: itemTokens[len - 1].value };
+  }
+  if (len >= 2 &&
+      itemTokens[len - 1].kind === "word" &&
+      !itemTokens[len - 1].quoted &&
+      itemTokens[len - 2].kind === "word" &&
+      itemTokens[len - 2].lower !== "as") {
+    return { core: itemTokens.slice(0, len - 1), alias: itemTokens[len - 1].value };
+  }
+  return { core: itemTokens, alias: null };
+}
+
+/**
+ * Нормализует SQL-тип приведения даты/времени к каноническому виду.
+ * @param {string} raw
+ * @returns {string|null}
+ */
+export function normalizeDateTimeCastType(raw) {
+  if (!raw) return null;
+  const key = String(raw).trim().toLowerCase().replace(/\s+/g, " ");
+  const map = {
+    date: "date",
+    timestamp: "timestamp",
+    timestamptz: "timestamptz",
+    "timestamp with time zone": "timestamptz",
+    "timestamp without time zone": "timestamp",
+    time: "time",
+    timetz: "timetz",
+    "time with time zone": "timetz",
+    "time without time zone": "time"
+  };
+  return map[key] || null;
+}
+
+const ISO_DATE_VALUE_RE = /^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?)?(Z|[+-]\d{2}(:?\d{2})?)?$/;
+
+/**
+ * Проверяет, похоже ли значение на ISO-дату/время.
+ * @param {string} raw
+ * @returns {boolean}
+ */
+export function isDateLikeValue(raw) {
+  if (typeof raw !== "string") return false;
+  return ISO_DATE_VALUE_RE.test(raw.trim());
+}
+
+function unquoteSqlStringToken(token) {
+  if (!token || token.kind !== "string") return "";
+  const value = token.value;
+  return value.length >= 2 ? value.slice(1, -1).replace(/''/g, "'") : value;
+}
+
+function buildDateExpression(value, castType) {
+  const literal = `'${String(value).replace(/'/g, "''")}'`;
+  return castType ? `${literal}::${castType}` : literal;
+}
+
+/**
+ * Распознаёт простую константу в SELECT: true/false, число или дату/время.
+ * @param {Array} coreTokens — токены выражения без алиаса
+ * @returns {{ kind: string, value: boolean|string, castType?: string|null, expression: string }|null}
+ */
+function detectConstantLiteral(coreTokens) {
+  if (!coreTokens || coreTokens.length === 0) return null;
+
+  // Типизированный литерал: DATE '...', TIMESTAMP '...', TIMESTAMPTZ '...'
+  if (coreTokens.length === 2 &&
+      coreTokens[0].kind === "word" &&
+      !coreTokens[0].quoted &&
+      coreTokens[1].kind === "string") {
+    const castType = normalizeDateTimeCastType(coreTokens[0].value);
+    const value = unquoteSqlStringToken(coreTokens[1]);
+    if (castType && isDateLikeValue(value)) {
+      return {
+        kind: "date",
+        value,
+        castType,
+        expression: `${coreTokens[0].value} ${coreTokens[1].value}`
+      };
+    }
+  }
+
+  // Строковый литерал: '...' или '...'::<тип>
+  if (coreTokens[0].kind === "string") {
+    if (coreTokens.some(t => t.quoted)) return null;
+    const value = unquoteSqlStringToken(coreTokens[0]);
+    if (!isDateLikeValue(value)) return null;
+    if (coreTokens.length === 1) {
+      return { kind: "date", value, castType: null, expression: coreTokens[0].value };
+    }
+    if (coreTokens.length >= 3 && coreTokens[1].kind === "op" && coreTokens[1].value === "::") {
+      const typeText = coreTokens.slice(2).map(t => t.value).join(" ");
+      const castType = normalizeDateTimeCastType(typeText);
+      if (castType) {
+        return { kind: "date", value, castType, expression: buildDateExpression(value, castType) };
+      }
+    }
+    return null;
+  }
+
+  if (coreTokens.some(t => t.quoted)) return null;
+  const text = coreTokens.map(t => t.value).join("").replace(/\s+/g, "");
+  if (/^(true|false)$/i.test(text)) {
+    const normalized = text.toLowerCase();
+    return { kind: "boolean", value: normalized === "true", expression: normalized };
+  }
+  if (/^[+-]?(\d+(\.\d+)?|\.\d+)$/.test(text)) {
+    return { kind: "number", value: text, expression: text };
+  }
+  return null;
+}
+
+/**
  * Разбирает плоский SQL-скрипт в патч состояния Генератора шаблонов.
  * @param {string} rawSql
  * @param {object} catalogData
@@ -737,6 +861,8 @@ export function parseSqlToBuilderState(rawSql, catalogData = null, options = {})
   const selectItems = splitByTopLevelComma(selectClauseTokens);
   const selectedColsByKey = new Map();
   const wildcardKeys = new Set();
+  const computedColumns = [];
+  const computedByAlias = new Map();
   let hasGlobalStar = false;
   let explicitColCount = 0;
 
@@ -786,7 +912,36 @@ export function parseSqlToBuilderState(rawSql, catalogData = null, options = {})
     }
 
     const rawExpr = cleanSql.slice(itemTokens[0].start, itemTokens[itemTokens.length - 1].end).trim();
-    warnings.push(`Вычисляемое поле в SELECT пропущено: «${rawExpr.slice(0, 55)}${rawExpr.length > 55 ? "…" : ""}»`);
+    const shortExpr = `${rawExpr.slice(0, 55)}${rawExpr.length > 55 ? "…" : ""}`;
+
+    const { core: exprTokens, alias } = extractSelectColumnAlias(itemTokens);
+    const literal = detectConstantLiteral(exprTokens);
+    if (literal) {
+      if (!alias || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) {
+        warnings.push(`Константа в SELECT без корректного имени поля пропущена: «${shortExpr}»`);
+        continue;
+      }
+      const aliasLow = alias.toLowerCase();
+      const existingIdx = computedByAlias.has(aliasLow) ? computedByAlias.get(aliasLow) : -1;
+      const entry = {
+        id: existingIdx >= 0 ? computedColumns[existingIdx].id : `cc_${computedColumns.length + 1}`,
+        alias,
+        kind: literal.kind,
+        value: literal.value,
+        expression: literal.expression
+      };
+      if (literal.kind === "date") entry.castType = literal.castType ?? null;
+      if (existingIdx >= 0) {
+        computedColumns[existingIdx] = entry;
+        warnings.push(`Расчётное поле «${alias}» встречается в SELECT несколько раз — использовано последнее значение.`);
+      } else {
+        computedByAlias.set(aliasLow, computedColumns.length);
+        computedColumns.push(entry);
+      }
+      continue;
+    }
+
+    warnings.push(`Вычисляемое поле в SELECT пропущено: «${shortExpr}»`);
   }
 
   let timelineAttributeMode = "all";
@@ -827,7 +982,8 @@ export function parseSqlToBuilderState(rawSql, catalogData = null, options = {})
       userCustomConditions,
       userTableFilters,
       timelineAttributeMode,
-      timelineSelectedColumns
+      timelineSelectedColumns,
+      computedColumns
     }
   };
 }

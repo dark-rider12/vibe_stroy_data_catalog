@@ -2,6 +2,7 @@ import "./setup.js";
 import fs from "fs";
 import path from "path";
 import vm from "vm";
+import { fileURLToPath } from "url";
 
 import { computeLayersAndVirtualNodes, optimizeSugiyamaLayout } from "../src/lineage/tableLineageSugiyama.js";
 import {
@@ -45,15 +46,18 @@ function getTableInfoStr(nodePath) {
   return null;
 }
 
-export async function testTableLineage(selectedNodeId, verbose = false) {
-  console.log(`\n======================================================`);
-  console.log(`ТЕСТИРОВАНИЕ LINEAGE: ${selectedNodeId}`);
-  console.log(`======================================================`);
+export async function testTableLineage(selectedNodeId, options = {}) {
+  const silent = options.silent === true;
+  const log = silent ? () => {} : (...args) => console.log(...args);
+
+  log(`\n======================================================`);
+  log(`ТЕСТИРОВАНИЕ LINEAGE: ${selectedNodeId}`);
+  log(`======================================================`);
 
   const unique_id = selectedNodeId.replace(/\./g, "-");
   const tableInfo = getTableInfoStr(selectedNodeId);
   if (!tableInfo || !tableInfo.lineage) {
-    console.log(`Внимание: Нет данных lineage для узла ${selectedNodeId}!`);
+    log(`Внимание: Нет данных lineage для узла ${selectedNodeId}!`);
     return { ok: false, microBends: [] };
   }
 
@@ -240,21 +244,21 @@ export async function testTableLineage(selectedNodeId, verbose = false) {
     }
   });
 
-  console.log(`Всего рёбер: ${splitEdges.length}`);
-  console.log(`Строго прямых связей (|Δ| < 2px): ${straightCount}`);
-  console.log(`Микроизломов (2px <= |Δ| < 15px): ${microBends.length}`);
+  log(`Всего рёбер: ${splitEdges.length}`);
+  log(`Строго прямых связей (|Δ| < 2px): ${straightCount}`);
+  log(`Микроизломов (2px <= |Δ| < 15px): ${microBends.length}`);
   if (microBends.length > 0) {
     microBends.forEach((b) =>
-      console.log(`   [ВНИМАНИЕ: МИКРОИЗЛОМ] ${b.edge} | sY=${b.sY} eY=${b.eY} Δ=${b.delta}px`)
+      log(`   [ВНИМАНИЕ: МИКРОИЗЛОМ] ${b.edge} | sY=${b.sY} eY=${b.eY} Δ=${b.delta}px`)
     );
   }
-  console.log(`Оторванных от портов связей: ${detachedEdges.length}`);
+  log(`Оторванных от портов связей: ${detachedEdges.length}`);
   if (detachedEdges.length > 0) {
     detachedEdges.forEach((d) =>
-      console.log(`   [ОШИБКА: ОТРЫВ] ${d.edge} (${d.side}) | renderedY=${d.rendered} actualPortY=${d.actual}`)
+      log(`   [ОШИБКА: ОТРЫВ] ${d.edge} (${d.side}) | renderedY=${d.rendered} actualPortY=${d.actual}`)
     );
   }
-  console.log(`Больших изгибов на другие уровни (|Δ| >= 15px): ${largeBends.length}`);
+  log(`Больших изгибов на другие уровни (|Δ| >= 15px): ${largeBends.length}`);
 
   return {
     ok: microBends.length === 0 && detachedEdges.length === 0,
@@ -299,4 +303,20 @@ async function run() {
   }
 }
 
-run();
+// Запускаем CLI только при прямом вызове файла, а не при импорте из других тестов.
+// Работает и для исходного ESM, и для CJS-бандла tests/.run_test.cjs (там import.meta пуст).
+function isMainModule() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const metaUrl = typeof import.meta !== "undefined" ? import.meta.url : undefined;
+    if (metaUrl) return path.resolve(entry) === fileURLToPath(metaUrl);
+  } catch {
+    // bundler заменил import.meta — используем запасной признак ниже
+  }
+  return /\.run_test\.cjs$/i.test(entry);
+}
+
+if (isMainModule()) {
+  run();
+}

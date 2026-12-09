@@ -7669,6 +7669,317 @@ body.sidebar-collapsed .tb-drawer-header {
     font-style: italic;
 }
 
+/* Расчётные поля-константы в SELECT */
+.tb-computed-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px 9px;
+    border-top: 1px dashed var(--grid-line);
+    background: #faf9ff;
+}
+
+.tb-computed-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.tb-computed-title {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 650;
+    color: #5b21b6;
+}
+
+.tb-computed-hint {
+    font-size: 10px;
+    font-weight: 400;
+    color: var(--text-gray);
+}
+
+.tb-computed-add {
+    flex-shrink: 0;
+    font-size: 10.5px;
+    font-weight: 550;
+    padding: 2px 8px;
+    border-radius: 5px;
+    border: 1px dashed #c4b5fd;
+    background: var(--white);
+    color: #6d28d9;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.tb-computed-add:hover {
+    border-color: #8b5cf6;
+    background: #f5f3ff;
+}
+
+.tb-computed-add:focus-visible {
+    outline: 2px solid #8b5cf6;
+    outline-offset: 1px;
+}
+
+.tb-computed-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+
+.tb-computed-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 7px;
+    border-radius: 5px;
+    border: 1px solid #ddd6fe;
+    background: #f5f3ff;
+    color: #4c1d95;
+    font-family: 'JetBrains Mono', Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.25;
+    cursor: pointer;
+    transition: all 0.14s ease;
+}
+
+.tb-computed-chip:hover {
+    border-color: #8b5cf6;
+    background: #ede9fe;
+}
+
+.tb-computed-chip:focus-visible {
+    outline: 2px solid #8b5cf6;
+    outline-offset: 1px;
+}
+
+.tb-computed-chip.is-override {
+    border-color: #f59e0b;
+    background: #fffbeb;
+    color: #92400e;
+}
+
+.tb-computed-chip.is-override .tb-computed-fn {
+    color: #d97706;
+}
+
+.tb-computed-fn {
+    font-style: italic;
+    font-weight: 700;
+    color: #7c3aed;
+}
+
+.tb-computed-chip-eq {
+    color: #a78bfa;
+}
+
+.tb-computed-chip-value {
+    font-weight: 600;
+}
+
+.tb-computed-chip.is-date {
+    max-width: 100%;
+}
+
+.tb-computed-chip.is-date .tb-computed-chip-value {
+    max-width: 172px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+}
+
+.tb-computed-chip-name {
+    font-weight: 600;
+}
+
+.tb-computed-chip.is-override .tb-computed-chip-value {
+    color: #b45309;
+}
+
+.tb-computed-edit-icon {
+    font-size: 9.5px;
+    opacity: 0.55;
+}
+
+.tb-computed-chip:hover .tb-computed-edit-icon {
+    opacity: 1;
+}
+
+.tb-computed-empty {
+    font-size: 10.5px;
+    font-style: italic;
+    color: var(--text-gray);
+}
+
+.tb-computed-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    margin-top: 2px;
+    padding: 9px 10px;
+    border-radius: 7px;
+    border: 1px solid #ddd6fe;
+    background: var(--white);
+    box-shadow: 0 4px 14px rgba(76, 29, 149, 0.1);
+}
+
+.tb-computed-editor-row {
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+}
+
+.tb-computed-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+.tb-computed-field--kind {
+    flex: 0 0 92px;
+}
+
+.tb-computed-field > span {
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: var(--text-gray);
+}
+
+.tb-computed-field input,
+.tb-computed-field select {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 4px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--white);
+    color: var(--text-dark);
+    font-family: 'JetBrains Mono', Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.3;
+}
+
+.tb-computed-field input:focus,
+.tb-computed-field select:focus {
+    outline: none;
+    border-color: #8b5cf6;
+    box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.15);
+}
+
+.tb-computed-editor-value .tb-computed-field--number,
+.tb-computed-editor-value .tb-computed-field--date,
+.tb-computed-editor-value .tb-computed-field--cast {
+    display: none;
+}
+
+.tb-computed-editor-value.is-number .tb-computed-field--bool {
+    display: none;
+}
+
+.tb-computed-editor-value.is-number .tb-computed-field--number {
+    display: flex;
+}
+
+.tb-computed-editor-value.is-date .tb-computed-field--bool,
+.tb-computed-editor-value.is-date .tb-computed-field--number {
+    display: none;
+}
+
+.tb-computed-editor-value.is-date .tb-computed-field--date {
+    display: flex;
+    flex: 1 1 auto;
+}
+
+.tb-computed-editor-value.is-date .tb-computed-field--cast {
+    display: flex;
+    flex: 0 0 118px;
+}
+
+.tb-computed-editor-preview {
+    padding: 5px 7px;
+    border-radius: 5px;
+    background: #f8fafc;
+    border: 1px solid var(--grid-line);
+    color: #334155;
+    font-family: 'JetBrains Mono', Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.tb-computed-editor-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+}
+
+.tb-computed-btn {
+    font-size: 10.5px;
+    font-weight: 550;
+    padding: 3px 9px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--white);
+    color: var(--text-gray);
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.tb-computed-btn:hover {
+    border-color: #8b5cf6;
+    color: #6d28d9;
+}
+
+.tb-computed-btn--primary {
+    background: #7c3aed;
+    border-color: #7c3aed;
+    color: var(--white);
+}
+
+.tb-computed-btn--primary:hover {
+    background: #6d28d9;
+    border-color: #6d28d9;
+    color: var(--white);
+}
+
+.tb-computed-btn--danger {
+    margin-right: auto;
+    color: #b91c1c;
+    border-color: #fecaca;
+}
+
+.tb-computed-btn--danger:hover {
+    border-color: #ef4444;
+    color: #991b1b;
+    background: #fef2f2;
+}
+
+.tb-computed-btn:focus-visible {
+    outline: 2px solid #8b5cf6;
+    outline-offset: 1px;
+}
+
+.tb-computed-note {
+    font-size: 10.5px;
+    line-height: 1.4;
+    color: #92400e;
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-radius: 5px;
+    padding: 5px 7px;
+}
+
 .tb-tl-attr-footer {
     font-size: 11px;
     line-height: 1.4;

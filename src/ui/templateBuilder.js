@@ -18,7 +18,7 @@ import {
   getScdFilterCapabilities,
   TECHNICAL_COLUMN_NAMES
 } from "../utils/sqlJoinInference.js";
-import { parseSqlToBuilderState } from "../utils/sqlToBuilderParser.js";
+import { parseSqlToBuilderState, normalizeDateTimeCastType, isDateLikeValue } from "../utils/sqlToBuilderParser.js";
 import { copyText } from "../utils/helpers.js";
 import { renderGraphView, drawGraphEdges } from "./templateBuilderGraphView.js";
 
@@ -64,6 +64,7 @@ export const templateBuilderState = {
   enableDmReportDateSlice: false, // Добавлять report_date BETWEEN dwh_start_date AND dwh_end_date для витрин DM
   userCustomConditions: {}, // Map<tableKey, { parentKey, joinType, conditionTemplate }> — ON-условия из импортированного SQL
   importWarnings: null, // Array<string> | null — предупреждения последнего импорта SQL
+  computedColumns: [], // Array<{ id, alias, kind: "boolean"|"number", value, expression }> — расчётные поля-константы в SELECT
   generatedSql: "",
   listeners: new Set(),
 
@@ -540,6 +541,144 @@ export function clearTimelineColumns(tableKey) {
   }
 }
 
+// ============================================================================
+// РАСЧЁТНЫЕ ПОЛЯ-КОНСТАНТЫ (computedColumns)
+// ============================================================================
+
+const NEW_COMPUTED_EDITOR_ID = "__new__";
+let activeComputedEditorId = null;
+let computedColumnSeq = 0;
+
+function nextComputedColumnId() {
+  computedColumnSeq += 1;
+  return `cc_ui_${computedColumnSeq}`;
+}
+
+/**
+ * Приводит ввод пользователя к внутреннему представлению расчётного поля.
+ * @returns {{id:string, alias:string, kind:string, value:boolean|string, castType?:string|null, expression:string}|null}
+ */
+function normalizeComputedColumnInput(input, forcedId = null) {
+  if (!input || typeof input !== "object") return null;
+  const alias = String(input.alias || "").trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) return null;
+
+  const kind = input.kind === "number"
+    ? "number"
+    : (input.kind === "date" ? "date" : "boolean");
+
+  if (kind === "date") {
+    const raw = String(input.value ?? "").trim();
+    if (!isDateLikeValue(raw)) return null;
+    const rawCast = String(input.castType ?? "").trim();
+    const castType = rawCast ? normalizeDateTimeCastType(rawCast) : null;
+    if (rawCast && !castType) return null;
+    const literal = `'${raw.replace(/'/g, "''")}'`;
+    return {
+      id: forcedId || input.id || nextComputedColumnId(),
+      alias,
+      kind,
+      value: raw,
+      castType,
+      expression: castType ? `${literal}::${castType}` : literal
+    };
+  }
+
+  if (kind === "number") {
+    const raw = String(input.value ?? "").trim();
+    if (!/^[+-]?(\d+(\.\d+)?|\.\d+)$/.test(raw)) return null;
+    return {
+      id: forcedId || input.id || nextComputedColumnId(),
+      alias,
+      kind,
+      value: raw,
+      expression: raw
+    };
+  }
+
+  const raw = input.value;
+  const boolValue = raw === true || raw === "true" || raw === 1 || raw === "1";
+  return {
+    id: forcedId || input.id || nextComputedColumnId(),
+    alias,
+    kind,
+    value: boolValue,
+    expression: boolValue ? "true" : "false"
+  };
+}
+
+/**
+ * Добавляет расчётное поле-константу. При совпадении имени обновляет существующее.
+ * @returns {boolean}
+ */
+export function addComputedColumn(input = {}) {
+  const normalized = normalizeComputedColumnInput(input);
+  if (!normalized) return false;
+
+  const existing = (templateBuilderState.computedColumns || [])
+    .find(c => c.alias.toLowerCase() === normalized.alias.toLowerCase());
+  if (existing) {
+    return updateComputedColumn(existing.id, normalized);
+  }
+
+  templateBuilderState.computedColumns = [...(templateBuilderState.computedColumns || []), normalized];
+  syncSqlAndNotify();
+  return true;
+}
+
+/**
+ * Обновляет расчётное поле по id.
+ * @returns {boolean}
+ */
+export function updateComputedColumn(id, patch = {}) {
+  const list = templateBuilderState.computedColumns || [];
+  const idx = list.findIndex(c => c.id === id);
+  if (idx < 0) return false;
+
+  const merged = normalizeComputedColumnInput({ ...list[idx], ...patch }, list[idx].id);
+  if (!merged) return false;
+
+  // Не допускаем дубль имени: если новый алиас занят другим полем — отклоняем
+  const duplicate = list.some((c, i) => i !== idx && c.alias.toLowerCase() === merged.alias.toLowerCase());
+  if (duplicate) return false;
+
+  const next = list.slice();
+  next[idx] = merged;
+  templateBuilderState.computedColumns = next;
+  syncSqlAndNotify();
+  return true;
+}
+
+/**
+ * Удаляет расчётное поле по id.
+ * @returns {boolean}
+ */
+export function removeComputedColumn(id) {
+  const list = templateBuilderState.computedColumns || [];
+  const next = list.filter(c => c.id !== id);
+  if (next.length === list.length) return false;
+  templateBuilderState.computedColumns = next;
+  syncSqlAndNotify();
+  return true;
+}
+
+/**
+ * Возвращает нижний регистр имён расчётных полей, совпадающих с реальными колонками таблиц.
+ */
+function getComputedConflictNames(list) {
+  const result = new Set();
+  if (!Array.isArray(list) || list.length === 0) return result;
+  const aliasSet = new Set(list.map(c => c.alias.toLowerCase()));
+  const catalogData = (typeof window !== "undefined" ? window.catalogData : null) || null;
+  for (const t of templateBuilderState.selectedTables || []) {
+    for (const col of getTableColumnObjects(t, catalogData)) {
+      const low = (col.name || "").toLowerCase();
+      if (aliasSet.has(low)) result.add(low);
+    }
+  }
+  return result;
+}
+
 /**
  * Очищает список добавленных таблиц.
  */
@@ -560,6 +699,7 @@ export function clearBuilderTables() {
   templateBuilderState.enableDmReportDateSlice = false;
   templateBuilderState.userCustomConditions = {};
   templateBuilderState.importWarnings = null;
+  templateBuilderState.computedColumns = [];
   templateBuilderState.isSimpleSettingsExpanded = false;
   templateBuilderState.graphViewTransform = { scale: 1, tx: 0, ty: 0, initialized: false };
   templateBuilderState.generatedSql = "";
@@ -844,7 +984,8 @@ export function generateTemplateSql(opts = {}) {
 
   if (isSelectedAttrMode) {
     const selectedCount = countSelectedBusinessColumns(templateBuilderState.selectedTables, catalogData, isSlicing);
-    if (selectedCount === 0) {
+    const hasComputed = !isSlicing && (templateBuilderState.computedColumns || []).length > 0;
+    if (selectedCount === 0 && !hasComputed) {
       if (scrollToResult) {
         showToast(
           isSlicing ? "Отметьте хотя бы одно поле для нарезки изменений" : "Отметьте хотя бы одно поле для SELECT",
@@ -886,7 +1027,8 @@ export function generateTemplateSql(opts = {}) {
     userTableFilters: templateBuilderState.userTableFilters,
     filterIsActiveOnly: isSlicing ? false : !!templateBuilderState.filterIsActiveOnly,
     factDateSliceColumn: isSlicing ? "" : factDateSliceColumn,
-    enableDmReportDateSlice: isSlicing ? false : !!templateBuilderState.enableDmReportDateSlice
+    enableDmReportDateSlice: isSlicing ? false : !!templateBuilderState.enableDmReportDateSlice,
+    computedColumns: isSlicing ? [] : (templateBuilderState.computedColumns || [])
   });
 
   templateBuilderState.generatedSql = sql;
@@ -939,11 +1081,15 @@ export function importSqlToTemplateBuilder(rawSql, options = {}) {
   templateBuilderState.userSelectedSources = patch.userSelectedSources || {};
   templateBuilderState.userCustomConditions = patch.userCustomConditions || {};
   templateBuilderState.userTableFilters = patch.userTableFilters || {};
-  // Режим выбора колонок: сбрасываем в "all" после импорта — парсер фиксирует колонки
-  // как справочник (timelineSelectedColumns), но пользователь сам решит нужен ли selected-режим.
-  // Оставить "selected" небезопасно: если колонки не найдены в каталоге → count=0 → SQL не генерируется.
-  templateBuilderState.timelineAttributeMode = "all";
+  // Режим выбора колонок: если импортированный скрипт явно перечислил колонки,
+  // переводим конструктор в режим "selected", чтобы сразу показать точный набор полей из скрипта.
+  // Если скрипт содержал только звездочки (SELECT * / alias.*), остаётся режим "all".
+  templateBuilderState.timelineAttributeMode = patch.timelineAttributeMode === "selected" ? "selected" : "all";
   templateBuilderState.timelineSelectedColumns = patch.timelineSelectedColumns || {};
+  templateBuilderState.computedColumns = (patch.computedColumns || [])
+    .map(c => normalizeComputedColumnInput(c, c?.id))
+    .filter(Boolean);
+  activeComputedEditorId = null;
 
   // Сбрасываем производные состояния
   templateBuilderState.expandedFilterKeys = {};
@@ -1646,6 +1792,15 @@ function ensureTimelineAttrRoot(settingsGrid) {
     root.addEventListener("change", (e) => {
       if (e.target && e.target.name === "tb-tl-attr-mode") {
         setTimelineAttributeMode(e.target.value);
+        return;
+      }
+      const editor = e.target?.closest?.(".tb-computed-editor");
+      if (editor) {
+        if (e.target.matches?.('[data-computed-field="kind"]')) {
+          syncComputedEditorKind(editor);
+        } else {
+          updateComputedEditorPreview(editor);
+        }
       }
     });
 
@@ -1657,6 +1812,11 @@ function ensureTimelineAttrRoot(settingsGrid) {
           clearBtn.classList.toggle("is-visible", templateBuilderState.timelineColumnFilter.length > 0);
         }
         renderTimelineAttributeList(root);
+        return;
+      }
+      const editor = e.target?.closest?.(".tb-computed-editor");
+      if (editor) {
+        updateComputedEditorPreview(editor);
       }
     });
 
@@ -1688,6 +1848,22 @@ function ensureTimelineAttrRoot(settingsGrid) {
         const normKey = tblKey.toLowerCase();
         templateBuilderState.timelineCollapsedTables[normKey] = !templateBuilderState.timelineCollapsedTables[normKey];
         renderTimelineAttributeList(root);
+      } else if (action === "computed-add") {
+        activeComputedEditorId = NEW_COMPUTED_EDITOR_ID;
+        renderComputedColumnsSection(root);
+      } else if (action === "computed-edit") {
+        activeComputedEditorId = btn.dataset.computedId || null;
+        renderComputedColumnsSection(root);
+      } else if (action === "computed-cancel") {
+        activeComputedEditorId = null;
+        renderComputedColumnsSection(root);
+      } else if (action === "computed-save") {
+        saveComputedEditor(root);
+      } else if (action === "computed-delete") {
+        const id = btn.dataset.computedId;
+        activeComputedEditorId = null;
+        if (id) removeComputedColumn(id);
+        renderComputedColumnsSection(root);
       }
     });
   }
@@ -1845,6 +2021,214 @@ function renderTimelineAttributeList(root) {
   tablesContainer.scrollTop = prevScrollTop;
 }
 
+function getComputedEditorKind(editor) {
+  const raw = editor?.querySelector?.('[data-computed-field="kind"]')?.value;
+  return raw === "number" ? "number" : (raw === "date" ? "date" : "boolean");
+}
+
+function getComputedEditorCastType(editor) {
+  return normalizeDateTimeCastType(editor?.querySelector?.('[data-computed-field="cast"]')?.value);
+}
+
+function buildEditorDateExpression(value, castType) {
+  const literal = `'${String(value).replace(/'/g, "''")}'`;
+  return castType ? `${literal}::${castType}` : literal;
+}
+
+function updateComputedEditorPreview(editor) {
+  if (!editor || typeof editor.querySelector !== "function") return;
+  const preview = editor.querySelector("[data-computed-preview]");
+  if (!preview) return;
+  const alias = editor.querySelector('[data-computed-field="alias"]')?.value?.trim() || "field_name";
+  const kind = getComputedEditorKind(editor);
+
+  let expr;
+  if (kind === "date") {
+    const value = editor.querySelector('[data-computed-field="value-date"]')?.value || "";
+    expr = buildEditorDateExpression(value, getComputedEditorCastType(editor));
+  } else if (kind === "number") {
+    const raw = editor.querySelector('[data-computed-field="value-number"]')?.value || "";
+    expr = String(raw).trim() || "0";
+  } else {
+    const raw = editor.querySelector('[data-computed-field="value-bool"]')?.value || "false";
+    expr = raw === "true" ? "true" : "false";
+  }
+
+  preview.textContent = `${expr} AS ${alias}`;
+}
+
+function syncComputedEditorKind(editor) {
+  if (!editor || typeof editor.querySelector !== "function") return;
+  const kind = getComputedEditorKind(editor);
+  const valueRow = editor.querySelector("[data-computed-value-row]");
+  if (valueRow) {
+    valueRow.classList.toggle("is-number", kind === "number");
+    valueRow.classList.toggle("is-date", kind === "date");
+  }
+  updateComputedEditorPreview(editor);
+}
+
+function saveComputedEditor(root) {
+  const editor = root?.querySelector?.(".tb-computed-editor");
+  if (!editor) return;
+  const alias = editor.querySelector('[data-computed-field="alias"]')?.value || "";
+  const kind = getComputedEditorKind(editor);
+
+  const payload = { alias, kind };
+  if (kind === "date") {
+    payload.value = editor.querySelector('[data-computed-field="value-date"]')?.value || "";
+    payload.castType = getComputedEditorCastType(editor);
+  } else if (kind === "number") {
+    payload.value = editor.querySelector('[data-computed-field="value-number"]')?.value || "";
+  } else {
+    payload.value = editor.querySelector('[data-computed-field="value-bool"]')?.value || "false";
+  }
+
+  const isNew = activeComputedEditorId === NEW_COMPUTED_EDITOR_ID;
+  const ok = isNew
+    ? addComputedColumn(payload)
+    : updateComputedColumn(activeComputedEditorId, payload);
+
+  if (!ok) {
+    showToast("Укажите имя поля (латиница, цифры, _) и корректное значение", "warning");
+    return;
+  }
+  activeComputedEditorId = null;
+  renderComputedColumnsSection(root);
+}
+
+/**
+ * Рендерит секцию «Расчётные поля» с чипами и (при необходимости) редактором.
+ */
+export function renderComputedColumnsSection(root) {
+  const section = root?.querySelector?.("#tb-computed-section");
+  if (!section) return;
+
+  const list = templateBuilderState.computedColumns || [];
+  const conflicts = getComputedConflictNames(list);
+  const isSlicing = isTimelineSlicingActive(window.catalogData || null);
+
+  const chips = list.map(item => {
+    const isOverride = conflicts.has(item.alias.toLowerCase());
+    const baseTitle = isOverride
+      ? `Расчётное поле ${item.alias} заменяет одноимённую колонку таблицы в SELECT`
+      : `Изменить расчётное поле ${item.alias}`;
+    const title = `${baseTitle}\n${item.expression} AS ${item.alias}`;
+    const valueText = item.kind === "date" && item.castType
+      ? `${item.value} :: ${item.castType}`
+      : String(item.value);
+    return `
+      <button type="button"
+              class="tb-computed-chip ${isOverride ? "is-override" : ""} ${item.kind === "date" ? "is-date" : ""}"
+              data-tl-action="computed-edit"
+              data-computed-id="${escapeHtml(item.id)}"
+              title="${escapeHtml(title)}">
+        <span class="tb-computed-fn" aria-hidden="true">ƒ</span>
+        <span class="tb-computed-chip-name">${escapeHtml(item.alias)}</span>
+        <span class="tb-computed-chip-eq">=</span>
+        <span class="tb-computed-chip-value">${escapeHtml(valueText)}</span>
+        <span class="tb-computed-edit-icon" aria-hidden="true">✎</span>
+      </button>
+    `;
+  }).join("");
+
+  let editorHtml = "";
+  if (activeComputedEditorId) {
+    const isNew = activeComputedEditorId === NEW_COMPUTED_EDITOR_ID;
+    const item = isNew ? null : list.find(c => c.id === activeComputedEditorId);
+    if (!isNew && !item) {
+      activeComputedEditorId = null;
+    } else {
+      const kind = item?.kind === "number"
+        ? "number"
+        : (item?.kind === "date" ? "date" : "boolean");
+      const alias = item?.alias || "";
+      const boolValue = item && (item.value === true || item.value === "true") ? "true" : "false";
+      const numberValue = item && item.kind === "number" ? String(item.value) : "0";
+      const dateValue = item && item.kind === "date" ? String(item.value) : "1900-01-01 00:00:00";
+      const castType = item && item.kind === "date" ? (item.castType || "") : "";
+      let previewExpr = item ? item.expression : "true";
+      if (!item) {
+        if (kind === "date") previewExpr = buildEditorDateExpression(dateValue, normalizeDateTimeCastType(castType));
+        else if (kind === "number") previewExpr = "0";
+      }
+      const editorId = isNew ? NEW_COMPUTED_EDITOR_ID : item.id;
+      const valueRowClass = kind === "number" ? "is-number" : (kind === "date" ? "is-date" : "");
+      editorHtml = `
+        <div class="tb-computed-editor" data-computed-editor-id="${escapeHtml(editorId)}">
+          <div class="tb-computed-editor-row">
+            <label class="tb-computed-field">
+              <span>Имя поля</span>
+              <input type="text" data-computed-field="alias" value="${escapeHtml(alias)}" placeholder="is_active" autocomplete="off">
+            </label>
+            <label class="tb-computed-field tb-computed-field--kind">
+              <span>Тип</span>
+              <select data-computed-field="kind">
+                <option value="boolean" ${kind === "boolean" ? "selected" : ""}>Флаг</option>
+                <option value="number" ${kind === "number" ? "selected" : ""}>Число</option>
+                <option value="date" ${kind === "date" ? "selected" : ""}>Дата</option>
+              </select>
+            </label>
+          </div>
+          <div class="tb-computed-editor-row tb-computed-editor-value ${valueRowClass}" data-computed-value-row>
+            <label class="tb-computed-field tb-computed-field--bool">
+              <span>Значение</span>
+              <select data-computed-field="value-bool">
+                <option value="true" ${boolValue === "true" ? "selected" : ""}>true</option>
+                <option value="false" ${boolValue === "false" ? "selected" : ""}>false</option>
+              </select>
+            </label>
+            <label class="tb-computed-field tb-computed-field--number">
+              <span>Значение</span>
+              <input type="text" data-computed-field="value-number" value="${escapeHtml(numberValue)}" placeholder="0" inputmode="decimal" autocomplete="off">
+            </label>
+            <label class="tb-computed-field tb-computed-field--date">
+              <span>Значение</span>
+              <input type="text" data-computed-field="value-date" value="${escapeHtml(dateValue)}" placeholder="1900-01-01 00:00:00" autocomplete="off">
+            </label>
+            <label class="tb-computed-field tb-computed-field--cast">
+              <span>Приведение</span>
+              <select data-computed-field="cast">
+                <option value="" ${castType === "" ? "selected" : ""}>без приведения</option>
+                <option value="date" ${castType === "date" ? "selected" : ""}>date</option>
+                <option value="timestamp" ${castType === "timestamp" ? "selected" : ""}>timestamp</option>
+                <option value="timestamptz" ${castType === "timestamptz" ? "selected" : ""}>timestamptz</option>
+                <option value="time" ${castType === "time" ? "selected" : ""}>time</option>
+              </select>
+            </label>
+          </div>
+          <div class="tb-computed-editor-preview" data-computed-preview>${escapeHtml(previewExpr)} AS ${escapeHtml(alias || "field_name")}</div>
+          <div class="tb-computed-editor-actions">
+            ${item
+              ? `<button type="button" class="tb-computed-btn tb-computed-btn--danger" data-tl-action="computed-delete" data-computed-id="${escapeHtml(item.id)}">Удалить</button>`
+              : `<span></span>`}
+            <button type="button" class="tb-computed-btn" data-tl-action="computed-cancel">Отмена</button>
+            <button type="button" class="tb-computed-btn tb-computed-btn--primary" data-tl-action="computed-save">Готово</button>
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  const emptyHint = list.length === 0 && !editorHtml
+    ? `<span class="tb-computed-empty">Нет расчётных полей</span>`
+    : "";
+
+  const slicingNote = isSlicing && list.length > 0
+    ? `<div class="tb-computed-note">В Timeline Slicing расчётные поля не добавляются в SQL — технические поля и даты вычисляются автоматически.</div>`
+    : "";
+
+  section.innerHTML = `
+    <div class="tb-computed-header">
+      <span class="tb-computed-title">Расчётные поля <span class="tb-computed-hint">ƒ — константа в SELECT</span></span>
+      <button type="button" class="tb-computed-add" data-tl-action="computed-add">+ Константа</button>
+    </div>
+    <div class="tb-computed-chips">${chips}${emptyHint}</div>
+    ${editorHtml}
+    ${slicingNote}
+  `;
+}
+
 function renderTimelineAttributePanel(root) {
   if (!root) return;
   if (!templateBuilderState.selectedTables || templateBuilderState.selectedTables.length === 0) {
@@ -1896,6 +2280,8 @@ function renderTimelineAttributePanel(root) {
       </div>
     `;
 
+    html += `<div id="tb-computed-section" class="tb-computed-section"></div>`;
+
     if (mode === "selected") {
       html += `
         <div class="tb-tl-attr-body">
@@ -1937,6 +2323,7 @@ function renderTimelineAttributePanel(root) {
   }
 
   renderTimelineAttributeList(root);
+  renderComputedColumnsSection(root);
 }
 
 function getActiveSettingsSummary() {
@@ -1962,6 +2349,9 @@ function getActiveSettingsSummary() {
   if (templateBuilderState.timelineAttributeMode === "selected") {
     const colCount = countSelectedBusinessColumns(templateBuilderState.selectedTables, catalogData, isSlicing);
     tags.push(`Поля: ${colCount}`);
+  }
+  if ((templateBuilderState.computedColumns || []).length > 0) {
+    tags.push(`Константы: ${templateBuilderState.computedColumns.length}`);
   }
 
   return { count: tags.length, summary: tags.join(" · ") };

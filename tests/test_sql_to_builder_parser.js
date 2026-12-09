@@ -323,6 +323,133 @@ test("29. contextDb позволяет разобрать schema.table без db
 });
 
 // ---------------------------------------------------------------------------
+// 11. Расчётные поля-константы (true/false, числа)
+// ---------------------------------------------------------------------------
+test("30. true AS is_active → computedColumns, без предупреждения", () => {
+  const sql = `SELECT a.account_id, true AS is_active FROM dds.core.accounts a`;
+  const r = parseSqlToBuilderState(sql, minCatalog);
+  assert(r.ok, "Разбор успешен");
+  const cc = r.statePatch.computedColumns || [];
+  assert(cc.length === 1, `Одна константа, получили: ${cc.length}`);
+  assert(cc[0]?.alias === "is_active", `alias = is_active, получили: ${cc[0]?.alias}`);
+  assert(cc[0]?.kind === "boolean" && cc[0]?.value === true, "true распознан как boolean");
+  assert(cc[0]?.expression === "true", `expression = true, получили: ${cc[0]?.expression}`);
+  assert(!r.warnings?.some(w => w.includes("Вычисляемое поле")), `Не должно быть предупреждения: ${JSON.stringify(r.warnings)}`);
+});
+
+test("31. Числовые константы (0, -1, 1.5) распознаются", () => {
+  const sql = `SELECT 0 AS cnt, -1 AS delta, 1.5 AS ratio, a.account_id FROM dds.core.accounts a`;
+  const r = parseSqlToBuilderState(sql, minCatalog);
+  assert(r.ok, "Разбор успешен");
+  const cc = r.statePatch.computedColumns || [];
+  assert(cc.length === 3, `Три константы, получили: ${cc.length}`);
+  const byAlias = Object.fromEntries(cc.map(c => [c.alias, c]));
+  assert(byAlias.cnt?.expression === "0" && byAlias.cnt?.kind === "number", "0 распознан");
+  assert(byAlias.delta?.expression === "-1" && byAlias.delta?.kind === "number", "-1 распознан");
+  assert(byAlias.ratio?.expression === "1.5" && byAlias.ratio?.kind === "number", "1.5 распознан");
+});
+
+test("32. false распознаётся со значением false", () => {
+  const sql = `SELECT false AS is_deleted, a.account_id FROM dds.core.accounts a`;
+  const r = parseSqlToBuilderState(sql, minCatalog);
+  const cc = r.statePatch.computedColumns || [];
+  assert(cc.length === 1 && cc[0].value === false, `false сохранён как false: ${JSON.stringify(cc)}`);
+});
+
+test("33. Строки, NULL, приведение типа и функции → предупреждения", () => {
+  const sql = `SELECT 'ACTIVE' AS status, NULL AS nullable, 0::text AS zero_text, COALESCE(a.client_id, 0) AS cid, a.account_id FROM dds.core.accounts a`;
+  const r = parseSqlToBuilderState(sql, minCatalog);
+  assert(r.ok, "Разбор успешен");
+  assert((r.statePatch.computedColumns || []).length === 0, "Строки/NULL/cast/функции не считаются константами");
+  for (const needle of ["status", "nullable", "zero_text", "COALESCE"]) {
+    assert(r.warnings?.some(w => w.includes(needle)), `Есть предупреждение про ${needle}: ${JSON.stringify(r.warnings)}`);
+  }
+});
+
+test("34. Константа без имени поля → предупреждение", () => {
+  const sql = `SELECT true, a.account_id FROM dds.core.accounts a`;
+  const r = parseSqlToBuilderState(sql, minCatalog);
+  assert((r.statePatch.computedColumns || []).length === 0, "Без алиаса константа не сохраняется");
+  assert(r.warnings?.some(w => w.includes("без корректного имени")), `Предупреждение об отсутствии имени: ${JSON.stringify(r.warnings)}`);
+});
+
+test("35. Повтор алиаса константы → последнее значение + предупреждение", () => {
+  const sql = `SELECT true AS flag, false AS flag, a.account_id FROM dds.core.accounts a`;
+  const r = parseSqlToBuilderState(sql, minCatalog);
+  const cc = r.statePatch.computedColumns || [];
+  assert(cc.length === 1, `Один алиас после дедупликации, получили: ${cc.length}`);
+  assert(cc[0].value === false, "Использовано последнее значение");
+  assert(r.warnings?.some(w => w.includes("несколько раз")), `Предупреждение о повторе: ${JSON.stringify(r.warnings)}`);
+});
+
+test("36. Закавыченный идентификатор true не считается константой", () => {
+  const sql = `SELECT "true" AS x, a.account_id FROM dds.core.accounts a`;
+  const r = parseSqlToBuilderState(sql, minCatalog);
+  assert((r.statePatch.computedColumns || []).length === 0, "Кавычки отключают распознавание константы");
+  assert(r.warnings?.some(w => w.includes("Вычисляемое поле")), "Вместо константы — предупреждение");
+});
+
+// ---------------------------------------------------------------------------
+// 12. Константы даты/времени
+// ---------------------------------------------------------------------------
+test("37. '1900-01-01 23:59:59.999'::timestamp AS dwh_start_date распознаётся", () => {
+  const sql = `SELECT a.account_id, '1900-01-01 23:59:59.999' :: timestamp as dwh_start_date FROM dds.core.accounts a`;
+  const r = parseSqlToBuilderState(sql, minCatalog);
+  assert(r.ok, "Разбор успешен");
+  const cc = r.statePatch.computedColumns || [];
+  assert(cc.length === 1, `Одна дата-константа, получили: ${cc.length}`);
+  assert(cc[0]?.alias === "dwh_start_date", `alias = dwh_start_date, получили: ${cc[0]?.alias}`);
+  assert(cc[0]?.kind === "date", `kind = date, получили: ${cc[0]?.kind}`);
+  assert(cc[0]?.castType === "timestamp", `castType = timestamp, получили: ${cc[0]?.castType}`);
+  assert(cc[0]?.value === "1900-01-01 23:59:59.999", `value без кавычек: ${cc[0]?.value}`);
+  assert(cc[0]?.expression === "'1900-01-01 23:59:59.999'::timestamp", `expression канонический: ${cc[0]?.expression}`);
+  assert(!r.warnings?.some(w => w.includes("Вычисляемое поле")), `Не должно быть предупреждения: ${JSON.stringify(r.warnings)}`);
+});
+
+test("38. '1900-01-01'::date и DATE '1900-01-01' распознаются", () => {
+  const sql = `SELECT '1900-01-01'::date AS start_date, DATE '1900-01-02' AS end_date, a.account_id FROM dds.core.accounts a`;
+  const r = parseSqlToBuilderState(sql, minCatalog);
+  const cc = r.statePatch.computedColumns || [];
+  const byAlias = Object.fromEntries(cc.map(c => [c.alias, c]));
+  assert(byAlias.start_date?.kind === "date" && byAlias.start_date?.castType === "date", `::date распознан: ${JSON.stringify(byAlias.start_date)}`);
+  assert(byAlias.end_date?.kind === "date" && byAlias.end_date?.castType === "date", `DATE '...' распознан: ${JSON.stringify(byAlias.end_date)}`);
+  assert(byAlias.end_date?.expression === "DATE '1900-01-02'", `Типизированный литерал сохранён: ${byAlias.end_date?.expression}`);
+});
+
+test("39. TIMESTAMP '1900-01-01 00:00:00' распознаётся", () => {
+  const sql = `SELECT TIMESTAMP '1900-01-01 00:00:00' AS created_at, a.account_id FROM dds.core.accounts a`;
+  const r = parseSqlToBuilderState(sql, minCatalog);
+  const cc = r.statePatch.computedColumns || [];
+  assert(cc.length === 1 && cc[0].kind === "date", `TIMESTAMP-литерал распознан: ${JSON.stringify(cc)}`);
+  assert(cc[0].castType === "timestamp", `castType = timestamp: ${cc[0]?.castType}`);
+});
+
+test("40. Дата без приведения сохраняется без ::date", () => {
+  const sql = `SELECT '1900-01-01' AS fallback_date, a.account_id FROM dds.core.accounts a`;
+  const r = parseSqlToBuilderState(sql, minCatalog);
+  const cc = r.statePatch.computedColumns || [];
+  assert(cc.length === 1, `Константа распознана: ${JSON.stringify(cc)}`);
+  assert(cc[0]?.kind === "date" && cc[0]?.castType === null, "Приведение не добавлено");
+  assert(cc[0]?.expression === "'1900-01-01'", `Выражение без ::date: ${cc[0]?.expression}`);
+});
+
+test("41. Не-датовые строки и now() → предупреждения", () => {
+  const sql = `SELECT 'ACTIVE' AS status, '' AS empty_val, now() AS created_at, a.account_id FROM dds.core.accounts a`;
+  const r = parseSqlToBuilderState(sql, minCatalog);
+  assert((r.statePatch.computedColumns || []).length === 0, "Строки и now() не считаются датой");
+  for (const needle of ["status", "empty_val", "now()"]) {
+    assert(r.warnings?.some(w => w.includes(needle)), `Есть предупреждение про ${needle}: ${JSON.stringify(r.warnings)}`);
+  }
+});
+
+test("42. Приведение к неизвестному типу → предупреждение, не константа", () => {
+  const sql = `SELECT '1900-01-01'::integer AS weird, a.account_id FROM dds.core.accounts a`;
+  const r = parseSqlToBuilderState(sql, minCatalog);
+  assert((r.statePatch.computedColumns || []).length === 0, "Неизвестное приведение не распознано");
+  assert(r.warnings?.some(w => w.includes("weird")), `Предупреждение про weird: ${JSON.stringify(r.warnings)}`);
+});
+
+// ---------------------------------------------------------------------------
 // Итог
 // ---------------------------------------------------------------------------
 const total = passed + failed;

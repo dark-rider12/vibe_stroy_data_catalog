@@ -248,12 +248,19 @@ docs/
 2. Проверить связанный функционал.
 3. Убедиться, что решение не нарушает существующую архитектуру.
 
-### Проверка и тестирование Lineage:
-* **Автоматическое тестирование в Node.js (РЕКОМЕНДУЕТСЯ)**:
-  Выполнить `npm test` (или `npm run test:lineage`). Раннер за десятки миллисекунд математически проверяет высоты портов, транзитные коридоры и выявляет даже 1-2px микроизломы ($2\text{px} \le |\Delta| < 15\text{px}$) на эталонном пакете графов без запуска браузера.
-  Подробная инструкция и запуск одиночных таблиц: [`docs/LINEAGE_TESTING_GUIDE.md`](file:///c:/test/generate_catalog_gemini/docs/LINEAGE_TESTING_GUIDE.md).
-* **Визуальная проверка через браузер (subagent / ручная)**:
-  [`docs/BROWSER_GUIDE.md`](file:///c:/test/generate_catalog_gemini/docs/BROWSER_GUIDE.md) — быстрый переход по прямому URL к таблице, вкладка Lineage, селекторы. Применяется для финальной визуальной оценки и проверки интерактивности (pan/zoom, клики).
+### Тестирование (Fast Lane, без браузера):
+* **Быстрый прогон во время разработки**: `npm run test:fast` (L1 связка HTML↔JS + L2 поведение UI, секунды).
+* **Полный прогон перед завершением задачи (обязательно)**: `npm test`. Раннер сам запускает все тесты
+  и печатает сводку с таймингами; при падении показывает последние строки вывода.
+* **Уровни**:
+  - L1 `tests/test_wiring_contract.js` — «мёртвые кнопки», пропавшие id, вкладки, битый собранный HTML;
+  - L2 `tests/test_ui_smoke.js` — реальные клики в настоящем DOM (jsdom): модалки, поиск, фильтры, навигация, режимы скрипта;
+  - L3 `tests/test_data_invariants.js` — инварианты на всём каталоге: метаданные, SQL-парсинг, обратимость обфускатора, DDL+INSERT, layout;
+  - L4 `tests/verify_lineages.js` — математическая геометрия рёбер: микроизломы $2\text{px} \le |\Delta| < 15\text{px}$, отрывы от портов.
+* Запуск одиночных тестов, правила добавления новых и диагностика падений: [`docs/TESTING_GUIDE.md`](file:///c:/test/generate_catalog_gemini/docs/TESTING_GUIDE.md).
+* Для геометрии одной таблицы: `node tests/.run_test.cjs <db.schema.table>`; подробности — [`docs/LINEAGE_TESTING_GUIDE.md`](file:///c:/test/generate_catalog_gemini/docs/LINEAGE_TESTING_GUIDE.md).
+* **Визуальная проверка через браузер (subagent / ручная)** — только финальный шаг:
+  [`docs/BROWSER_GUIDE.md`](file:///c:/test/generate_catalog_gemini/docs/BROWSER_GUIDE.md) — быстрый переход по прямому URL к таблице, вкладка Lineage, селекторы. Проверяет цвета, шрифты, иконки, pan/zoom, drag&drop.
 
 ---
 

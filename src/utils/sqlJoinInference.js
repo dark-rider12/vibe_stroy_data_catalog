@@ -3084,6 +3084,86 @@ function generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalo
 }
 
 /**
+ * Нормализует пользовательский список расчётных полей-констант.
+ * Оставляет только валидные алиасы и непустые выражения, дедуплицирует по имени.
+ * @param {Array<object>|null} list
+ * @returns {Array<{alias: string, expression: string}>}
+ */
+function normalizeComputedColumns(list) {
+  const out = [];
+  const seen = new Set();
+  if (!Array.isArray(list)) return out;
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const alias = String(item.alias || "").trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) continue;
+    let expression = String(item.expression || "").trim();
+    if (!expression && item.value !== undefined && item.value !== null) {
+      if (item.kind === "date") {
+        const castMap = {
+          date: "date",
+          timestamp: "timestamp",
+          timestamptz: "timestamptz",
+          time: "time",
+          timetz: "timetz"
+        };
+        const castType = castMap[String(item.castType || "").trim().toLowerCase()] || null;
+        const literal = `'${String(item.value).replace(/'/g, "''")}'`;
+        expression = castType ? `${literal}::${castType}` : literal;
+      } else {
+        expression = String(item.value).trim();
+      }
+    }
+    if (!expression) continue;
+    const low = alias.toLowerCase();
+    if (seen.has(low)) continue;
+    seen.add(low);
+    out.push({ alias, expression });
+  }
+  return out;
+}
+
+/**
+ * Проверяет, совпадает ли имя расчётного поля с реальной колонкой одной из таблиц.
+ */
+function hasComputedColumnNameConflict(computedColumns, tablesInfo, catalogData) {
+  if (!computedColumns.length) return false;
+  const aliasSet = new Set(computedColumns.map(c => c.alias.toLowerCase()));
+  for (const { table } of tablesInfo) {
+    for (const col of getTableColumns(table, catalogData)) {
+      if (aliasSet.has(col.toLowerCase())) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Строит явный список выходных колонок для всех таблиц SELECT.
+ * Используется при конфликте имён с расчётными полями: физические колонки
+ * с совпадающим именем исключаются, чтобы не получить дубль при CTAS.
+ */
+function buildExplicitProjection(fromTable, fromAlias, joinPlan, catalogData, computedColumns) {
+  const tablesInfo = [
+    { table: fromTable, alias: fromAlias },
+    ...joinPlan.map(j => ({ table: j.table, alias: j.alias }))
+  ];
+  const selectedColsByTable = new Map();
+  for (const info of tablesInfo) {
+    const cols = getTableColumns(info.table, catalogData);
+    if (cols.length > 0) selectedColsByTable.set(getTableKey(info.table), cols);
+  }
+  const computedNames = computedColumns.map(c => c.alias);
+  const { resolveForTable } = createSelectedColumnResolver(catalogData, selectedColsByTable, {
+    reservedOutNames: computedNames,
+    excludedColNames: computedNames
+  });
+  return [
+    ...resolveForTable(fromTable, fromAlias),
+    ...joinPlan.flatMap(j => resolveForTable(j.table, j.alias))
+  ].map(r => r.selectExpr);
+}
+
+/**
  * Генерирует готовый текстовый SQL-скрипт (SELECT-запрос) шаблона витрины.
  * @param {Array<object>} tables 
  * @param {object} options 
@@ -3105,7 +3185,8 @@ export function generateSqlTemplate(tables, options = {}) {
     userTableFilters = null,
     filterIsActiveOnly = false,
     factDateSliceColumn = "",
-    enableDmReportDateSlice = false
+    enableDmReportDateSlice = false,
+    computedColumns = null
   } = options;
 
   if (!tables || tables.length === 0) {
@@ -3140,6 +3221,8 @@ export function generateSqlTemplate(tables, options = {}) {
     return generateTimelineSlicingTemplate(tables, plan, effectiveTargetDb, catalogData, customColumnsSpec, userTableFilters);
   }
   const { fromTable, fromAlias, joinPlan, explanations } = plan;
+  const normalizedComputedColumns = normalizeComputedColumns(computedColumns);
+  const computedSelectExprs = normalizedComputedColumns.map(c => `${c.expression} AS ${c.alias}`);
 
   // В обычном режиме при выборе конкретных полей отбираем нужные колонки (с дедупликацией) и отбрасываем пустые LEFT JOIN-ветки
   let effectiveJoinPlan = joinPlan;
@@ -3148,7 +3231,11 @@ export function generateSqlTemplate(tables, options = {}) {
 
   if (customColumnsSpec !== null) {
     const selectedColsByTable = buildSelectedColumnsMap(customColumnsSpec);
-    const { resolveForTable } = createSelectedColumnResolver(catalogData, selectedColsByTable);
+    const computedNames = normalizedComputedColumns.map(c => c.alias);
+    const { resolveForTable } = createSelectedColumnResolver(catalogData, selectedColsByTable, {
+      reservedOutNames: computedNames,
+      excludedColNames: computedNames
+    });
     const neededKeys = resolveTimelineActiveTableKeys(plan, customColumnsSpec, catalogData, { allowTechnicalAndKeys: true });
     const candJoinPlan = joinPlan.filter(j => neededKeys.has(getTableKey(j.table)));
     const resolvedExprs = [
@@ -3156,10 +3243,10 @@ export function generateSqlTemplate(tables, options = {}) {
       ...candJoinPlan.flatMap(j => resolveForTable(j.table, j.alias))
     ].map(r => r.selectExpr);
 
-    if (resolvedExprs.length > 0) {
+    if (resolvedExprs.length > 0 || computedSelectExprs.length > 0) {
       effectiveJoinPlan = candJoinPlan;
       skippedJoinTables = joinPlan.filter(j => !neededKeys.has(getTableKey(j.table)));
-      customSelectExprs = resolvedExprs;
+      customSelectExprs = [...resolvedExprs, ...computedSelectExprs];
     }
   }
 
@@ -3178,26 +3265,31 @@ export function generateSqlTemplate(tables, options = {}) {
 
   // 1. Блок SELECT
   lines.push("SELECT");
+  let selectExprs;
   if (customSelectExprs) {
-    const selectLines = customSelectExprs.map((expr, idx) => {
-      const comma = idx === customSelectExprs.length - 1 ? "" : ",";
-      return `    ${expr}${comma}`;
-    });
-    lines.push(selectLines.join("\n"));
+    selectExprs = customSelectExprs.slice();
   } else {
     const allSelectTables = [
       { table: fromTable, alias: fromAlias },
       ...effectiveJoinPlan.map(j => ({ table: j.table, alias: j.alias }))
     ];
 
-    const selectLines = allSelectTables.map((item, idx) => {
-      const isLast = idx === allSelectTables.length - 1;
-      const comma = isLast ? "" : ",";
-      return `    ${item.alias}.*${comma}`;
-    });
-
-    lines.push(selectLines.join("\n"));
+    if (hasComputedColumnNameConflict(normalizedComputedColumns, allSelectTables, catalogData)) {
+      selectExprs = buildExplicitProjection(fromTable, fromAlias, effectiveJoinPlan, catalogData, normalizedComputedColumns);
+    } else {
+      selectExprs = allSelectTables.map(item => `${item.alias}.*`);
+    }
+    selectExprs.push(...computedSelectExprs);
   }
+
+  if (selectExprs.length === 0) {
+    selectExprs = ["*"];
+  }
+  const selectLines = selectExprs.map((expr, idx) => {
+    const comma = idx === selectExprs.length - 1 ? "" : ",";
+    return `    ${expr}${comma}`;
+  });
+  lines.push(selectLines.join("\n"));
 
   // 2. Блок FROM с поддержкой внешних таблиц (ext_*) и предфильтрующих CTE
   const fromFullName = getSourceRef(fromTable);
