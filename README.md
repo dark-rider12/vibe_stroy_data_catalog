@@ -1,17 +1,20 @@
 
 https://github.com/user-attachments/assets/66e93ee8-b749-4132-bc71-f2d502e2ea00
 
-# 🚀 Vibe Stroy Data Catalog (DWH Data Catalog Generator)
+# Vibe Stroy Data Catalog
+
+Лёгкий статический каталог данных и детерминированный генератор SQL-витрин для PostgreSQL с автоматическим **column-level lineage**.
+
+### Зачем этот инструмент?
+Документация DWH в Confluence устаревает в момент сохранения, а разбор легаси-витрин на 20+ джойнов превращается в ручную археологию. Тяжёлые enterprise-комбайны вроде **DataHub** или **OpenMetadata** требуют отдельного кластера, десятков контейнеров и ресурсоёмкой поддержки, что избыточно для большинства команд на PostgreSQL.
+
+**Vibe Stroy Data Catalog** разворачивается за пару минут в одном контейнере, сам парсит метаданные и SQL-скрипты (AST), строит граф зависимостей до уровня колонок, находит «осиротевшие» таблицы и помогает собирать шаблоны витрин с автопоиском условий `JOIN` и поддержкой историчности (SCD2) без магии и галлюцинаций ИИ.
 
 [![Node.js](https://img.shields.io/badge/Node.js-18+-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14+-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![esbuild](https://img.shields.io/badge/Bundler-esbuild-FFCF00?logo=esbuild&logoColor=black)](https://esbuild.github.io/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-
-Генератор автономного статического **Data Catalog & Lineage** для корпоративных хранилищ данных (DWH) на базе **PostgreSQL**.
-
-Каталог собирается в полностью автономную папку `dist/` (`index.html` + бандлы JS/CSS) и работает локально прямо из браузера **без необходимости держать runtime backend или сервер приложений**.
 
 ---
 
@@ -104,7 +107,30 @@ flowchart LR
 
 ---
 
-## 🚀 Быстрый старт
+## 🐳 Быстрый демо-запуск в Docker (1 команда)
+
+Если вы хотите быстро опробовать проект без ручной установки Python, Node.js и настройки PostgreSQL, воспользуйтесь готовым окружением Docker Compose с преднастроенным демонстрационным DWH:
+
+```bash
+docker-compose up -d --build
+```
+
+**Команда автоматически:**
+1. Развернёт PostgreSQL 16 с базами данных `ods`, `dds` и `dm`.
+2. Применит структуру тестового DWH, свяжет слои через `postgres_fdw` и активирует сбор метаданных в `public.sql_inventory`.
+3. Соберёт JavaScript-бандлы и выполнит генерацию каталога (`generate_catalog.py`).
+4. Запустит веб-сервер с готовым каталогом.
+
+После успешного запуска перейдите в браузере по адресу: **[http://localhost:8000](http://localhost:8000)**
+
+Остановить окружение и удалить тестовые базы данных:
+```bash
+docker-compose down -v
+```
+
+---
+
+## 🚀 Ручной запуск и разработка
 
 ### 1. Клонирование репозитория и установка зависимостей
 
@@ -189,3 +215,8 @@ npm test
 ## 📄 Лицензия
 
 Проект распространяется под лицензией [MIT](LICENSE).
+
+---
+
+## Обратная связь
+пишите напрямую в Telegram: https://t.me/Dark_Rider_1234

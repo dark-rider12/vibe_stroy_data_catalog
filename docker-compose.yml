@@ -1,0 +1,41 @@
+version: '3.8'
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: dwh_postgres_db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: Flint1100
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./demo/init:/docker-entrypoint-initdb.d
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    container_name: dwh_catalog_app
+    environment:
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_USER=postgres
+      - DB_PASSWORD=Flint1100
+    ports:
+      - "8000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    command: >
+      sh -c "
+        python generate_catalog.py &&
+        node server.js
+      "
+
+volumes:
+  pgdata:
