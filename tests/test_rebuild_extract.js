@@ -390,13 +390,20 @@ async function runTests() {
         assert.deepEqual(emptyItems, []);
     });
 
-    // 3. Dock renders Extract button to the left of Источников and opens Extract modal on click
+    // 3. Dock renders Extract button to the left of stats and opens Extract modal on click
+    // Extract учитывает только ODS-таблицы, помеченные "New Data" (активные источники ODS)
     await withTestEnv('extract_dock', ({ body, pane }) => {
+        // non-ODS источник (Rebuild) не должен попадать в Extract
         toggleNewDataSource('dm.core.mart', 'extract_dock');
-        const dock = pane.querySelector('.ln-rebuild-dock');
+        let dock = pane.querySelector('.ln-rebuild-dock');
         assert.ok(dock, 'Expected .ln-rebuild-dock element to be rendered in pane');
         assert.ok(dock.innerHTML.includes('id="btn-extract-extract_dock"'), 'Expected Extract button id');
-        assert.ok(dock.innerHTML.includes('Extract (2)'), 'Expected Extract (2) count label');
+        assert.ok(!dock.innerHTML.includes('Extract (2)'), 'Non-ODS source must not be counted in Extract');
+
+        // добавляем ODS "New Data" — теперь в Extract попадает только он
+        toggleNewDataSource('ods.core.cft_z_product', 'extract_dock');
+        dock = pane.querySelector('.ln-rebuild-dock');
+        assert.ok(dock.innerHTML.includes('Extract (1)'), 'Expected Extract (1) for one ODS New Data source');
 
         const extractIdx = dock.innerHTML.indexOf('btn-extract-extract_dock');
         const statsIdx = dock.innerHTML.indexOf('ln-dock-stats');
@@ -411,8 +418,10 @@ async function runTests() {
     });
 
     // 4. Modal opens, copies formatted list, handles Escape/close, and handles empty state
+    // Модалка строится по ODS-таблицам, помеченным "New Data" (не по downstream-цепочке)
     await withTestEnv('extract_modal', async ({ body, windowListeners, clipboardWrites }) => {
-        toggleNewDataSource('dm.core.mart', 'extract_modal');
+        toggleNewDataSource('ods.core.cft_z_account', 'extract_modal');
+        toggleNewDataSource('ods.core.cft_z_product', 'extract_modal');
         openExtractModal('extract_modal');
 
         const overlay = body.querySelector('.rebuild-modal-overlay');
@@ -446,9 +455,9 @@ async function runTests() {
             'Expected Escape handler removed cleanly'
         );
 
-        // Empty state
+        // Empty state: ODS-источник есть, но это не cft_z_*
         resetRebuildFlow('extract_modal');
-        toggleNewDataSource('dds.core.only_abs', 'extract_modal');
+        toggleNewDataSource('ods.core.abs_card', 'extract_modal');
         openExtractModal('extract_modal');
 
         const emptyOverlay = body.querySelector('.rebuild-modal-overlay');

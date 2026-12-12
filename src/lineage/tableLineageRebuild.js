@@ -123,11 +123,11 @@ export function canCheckNode(nodeId, state, impactedData) {
   const parents = impactedData.parentsMap.get(nodeId) || [];
   if (parents.length === 0) return true;
 
-  // Все родители из активной ветки пересборки должны быть удовлетворены
-  return parents.every((p) => {
+  // Достаточно одного готового родителя в активной ветке: источник или уже выбранный шаг
+  return parents.some((p) => {
     if (state.activeSources.has(p)) return true;
     if (impactedData.impacted.has(p)) {
-      // Родитель обязан быть выбранным (checkedNodes)
+      // Родитель был выбран (checkedNodes)
       return state.checkedNodes.has(p);
     }
     return false;
@@ -148,11 +148,15 @@ function cascadeUncheck(nodeId, state, impactedData) {
     state.checkedNodes.forEach((n) => {
       if (toRemove.has(n)) return;
       const parents = impactedData.parentsMap.get(n) || [];
-      const hasUnsatisfiedParent = parents.some((p) => {
-        if (state.activeSources.has(p)) return false;
-        return toRemove.has(p) || !state.checkedNodes.has(p);
+      if (parents.length === 0) return;
+
+      // OR-правило: потомок остаётся валидным, если есть хотя бы один готовый родитель
+      const hasSatisfiedParent = parents.some((p) => {
+        if (toRemove.has(p)) return false;
+        if (state.activeSources.has(p)) return true;
+        return state.checkedNodes.has(p);
       });
-      if (hasUnsatisfiedParent) {
+      if (!hasSatisfiedParent) {
         toRemove.add(n);
         changed = true;
       }
@@ -774,7 +778,8 @@ function renderRebuildDock(pane, uniqueId, sourcesCount, checkedCount, blockedCo
   const canvas = pane.querySelector(".lineage-canvas") || document.getElementById(`canvas-${uniqueId}`);
   const state = getState(uniqueId);
   const canStepBack = canStepBackSources(canvas, state);
-  const extractSeedIds = new Set([...state.activeSources, ...state.checkedNodes]);
+  // Extract: только ODS-таблицы, помеченные пользователем как "New Data" (cft_z_* источник)
+  const extractSeedIds = new Set(Array.from(state.activeSources).filter((id) => id.toLowerCase().startsWith("ods.")));
   const extractCount = collectExtractOdsTables(extractSeedIds, canvas).length;
   const extractBtnText = extractCount > 0 ? `Extract (${extractCount})` : "Extract";
 
@@ -907,8 +912,6 @@ export function openRebuildSqlModal(uniqueId) {
       return null;
     }
 
-    const removableNodes = getRemovableNodesInQueue(canvas, currentQueue);
-
     // Группируем последовательность шагов по базам данных (сохраняя топологический порядок DAG)
     const dbGroups = [];
     currentQueue.forEach((tblId) => {
@@ -941,8 +944,7 @@ export function openRebuildSqlModal(uniqueId) {
       group.tables.forEach((t) => {
         stepCounter++;
         const stepNum = stepCounter;
-        const isRemovable = removableNodes.has(t.tblId);
-        stepsMeta.push({ stepNum, tblId: t.tblId, isRemovable });
+        stepsMeta.push({ stepNum, tblId: t.tblId, isRemovable: true });
         sec.tableCount++;
 
         const rawScript = getFullSqlScript(t.tblId).trim();
@@ -984,7 +986,7 @@ export function openRebuildSqlModal(uniqueId) {
       currentTabKey = Array.from(scriptsMap.keys())[0] || "";
     }
 
-    return { queue: currentQueue, stepsMeta, scriptsMap, removableNodes };
+    return { queue: currentQueue, stepsMeta, scriptsMap };
   };
 
   const initialData = computeRebuildData();
@@ -1046,18 +1048,10 @@ export function openRebuildSqlModal(uniqueId) {
     stepsContainer.innerHTML = stepsMeta
       .map(
         (s) => `
-        <div class="rebuild-step-item ${s.isRemovable ? "is-removable" : ""}" ${
-          !s.isRemovable
-            ? 'title="Нельзя удалить: от этой таблицы зависят следующие шаги в очереди"'
-            : ""
-        }>
+        <div class="rebuild-step-item is-removable" title="Удалить таблицу из очереди пересборки">
           <span class="rebuild-step-number">${s.stepNum}</span>
           <span class="rebuild-step-name">${s.tblId}</span>
-          ${
-            s.isRemovable
-              ? `<button class="rebuild-step-remove-btn" data-tbl-id="${s.tblId}" title="Удалить из очереди">✕</button>`
-              : ""
-          }
+          <button class="rebuild-step-remove-btn" data-tbl-id="${s.tblId}" title="Удалить из очереди">✕</button>
         </div>`
       )
       .join("");
@@ -1068,10 +1062,27 @@ export function openRebuildSqlModal(uniqueId) {
         const tblId = btn.dataset.tblId;
         if (!tblId) return;
 
-        // Удаляем узел из очереди пересборки
-        state.checkedNodes.delete(tblId);
+        // Удаляем узел из очереди пересборки.
+        // Зависимые downstream-шаги снимутся каскадно только если у них не остаётся
+        // ни одного готового родителя в активной ветке (OR-правило).
+        const impactedData = computeImpactedSubgraph(canvas, state.activeSources);
+        if (state.checkedNodes.has(tblId)) {
+          cascadeUncheck(tblId, state, impactedData);
+        }
+        // Если удаляемый узел был активным источником (например, не-ODS Rebuild),
+        // деактивируем источник и перепроверяем оставшуюся очередь.
         if (state.activeSources.has(tblId)) {
           state.activeSources.delete(tblId);
+          const impactedAfterSource = computeImpactedSubgraph(canvas, state.activeSources);
+          const invalid = [];
+          state.checkedNodes.forEach((n) => {
+            if (!state.activeSources.has(n)) {
+              if (!impactedAfterSource.impacted.has(n) || !canCheckNode(n, state, impactedAfterSource)) {
+                invalid.push(n);
+              }
+            }
+          });
+          invalid.forEach((n) => cascadeUncheck(n, state, impactedAfterSource));
         }
 
         // Обновляем граф и плавающий док на канвасе
@@ -1143,63 +1154,87 @@ export function openRebuildSqlModal(uniqueId) {
 export function openExtractModal(uniqueId) {
   const canvas = document.getElementById(`canvas-${uniqueId}`);
   const state = getState(uniqueId);
-  const seedIds = new Set([...state.activeSources, ...state.checkedNodes]);
-  const extractItems = collectExtractOdsTables(seedIds, canvas);
-  const hasItems = extractItems.length > 0;
-  const extractText = formatExtractListString(extractItems.map((item) => item.zName));
+  // Только ODS-таблицы, подсвеченные значком "New Data" на lineage
+  const seedIds = new Set(Array.from(state.activeSources).filter((id) => id.toLowerCase().startsWith("ods.")));
+  let currentItems = collectExtractOdsTables(seedIds, canvas);
 
   const modalOverlay = document.createElement("div");
   modalOverlay.className = "rebuild-modal-overlay";
 
-  const mappingHtml = hasItems
-    ? `
-      <div class="rebuild-extract-mapping">
-        <div class="rebuild-extract-mapping-title">Найденные таблицы сырого слоя (${extractItems.length}):</div>
-        <div class="rebuild-extract-mapping-list">
-          ${extractItems
-            .map(
-              (item) => `
-              <div class="rebuild-extract-mapping-item">
-                <code>${escapeHtml(item.tableId)}</code>
-                <span>→</span>
-                <code>${escapeHtml(item.zName)}</code>
-              </div>`
-            )
-            .join("")}
+  const buildModalHtml = () => {
+    const hasItems = currentItems.length > 0;
+    const extractText = formatExtractListString(currentItems.map((item) => item.zName));
+
+    const mappingHtml = hasItems
+      ? `
+        <div class="rebuild-extract-mapping">
+          <div class="rebuild-extract-mapping-title">Найденные таблицы сырого слоя (${currentItems.length}):</div>
+          <div class="rebuild-extract-mapping-list">
+            ${currentItems
+              .map(
+                (item) => `
+                <div class="rebuild-extract-mapping-item is-removable" title="Можно удалить из списка Extract">
+                  <code>${escapeHtml(item.tableId)}</code>
+                  <span class="rebuild-extract-arrow">→</span>
+                  <code class="rebuild-extract-zname">${escapeHtml(item.zName)}</code>
+                  <button class="rebuild-extract-remove-btn" data-zname="${escapeHtml(item.zName)}" title="Удалить из списка">✕</button>
+                </div>`
+              )
+              .join("")}
+          </div>
+        </div>
+      `
+      : `<div class="rebuild-extract-empty">Не найдено родительских таблиц сырого слоя (<code>ods</code>), начинающихся с <code>cft_z_</code>.</div>`;
+
+    return `
+      <div class="rebuild-modal-card rebuild-extract-card">
+        <div class="rebuild-modal-header">
+          <div class="rebuild-modal-title-group">
+            <h3 class="rebuild-modal-title"><span class="rebuild-modal-brand rebuild-extract-brand">GravityFlow</span></h3>
+            <p class="rebuild-modal-subtitle">Таблицы сырого слоя (<code>cft_z_*</code>) для запуска экстракта</p>
+          </div>
+          <button class="rebuild-modal-close-btn" title="Закрыть">✕</button>
+        </div>
+
+        <div class="rebuild-modal-body rebuild-extract-body">
+          ${
+            hasItems
+              ? `
+            <div class="rebuild-code-container rebuild-extract-code-box">
+              <div class="rebuild-code-header">
+                <span>Список для Extract</span>
+                <button class="rebuild-btn rebuild-btn--primary rebuild-extract-copy-btn" id="btn-extract-copy-${uniqueId}">Копировать</button>
+              </div>
+              <pre class="rebuild-code-pre rebuild-extract-pre"><code id="rebuild-extract-text-${uniqueId}">${escapeHtml(extractText)}</code></pre>
+            </div>`
+              : ""
+          }
+          ${mappingHtml}
         </div>
       </div>
-    `
-    : `<div class="rebuild-extract-empty">Не найдено родительских таблиц сырого слоя (<code>ods</code>), начинающихся с <code>cft_z_</code>.</div>`;
+    `;
+  };
 
-  modalOverlay.innerHTML = `
-    <div class="rebuild-modal-card rebuild-extract-card">
-      <div class="rebuild-modal-header">
-        <div class="rebuild-modal-title-group">
-          <h3 class="rebuild-modal-title"><span class="rebuild-modal-brand rebuild-extract-brand">GravityFlow</span></h3>
-          <p class="rebuild-modal-subtitle">Таблицы сырого слоя (<code>cft_z_*</code>) для запуска экстракта</p>
-        </div>
-        <button class="rebuild-modal-close-btn" title="Закрыть">✕</button>
-      </div>
+  const bindHandlers = () => {
+    modalOverlay.querySelector(".rebuild-modal-close-btn").onclick = closeModal;
+    modalOverlay.querySelectorAll(".rebuild-extract-remove-btn").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const zName = btn.dataset.zname;
+        currentItems = currentItems.filter((it) => it.zName !== zName);
+        render();
+      };
+    });
+    const copyBtn = modalOverlay.querySelector(`#btn-extract-copy-${uniqueId}`);
+    if (copyBtn) {
+      copyBtn.onclick = () => copyTextWithFeedback(formatExtractListString(currentItems.map((item) => item.zName)), copyBtn);
+    }
+  };
 
-      <div class="rebuild-modal-body rebuild-extract-body">
-        ${
-          hasItems
-            ? `
-          <div class="rebuild-code-container rebuild-extract-code-box">
-            <div class="rebuild-code-header">
-              <span>Список для Extract</span>
-              <button class="rebuild-btn rebuild-btn--primary rebuild-extract-copy-btn" id="btn-extract-copy-${uniqueId}">Копировать</button>
-            </div>
-            <pre class="rebuild-code-pre rebuild-extract-pre"><code id="rebuild-extract-text-${uniqueId}">${escapeHtml(extractText)}</code></pre>
-          </div>`
-            : ""
-        }
-        ${mappingHtml}
-      </div>
-    </div>
-  `;
-
-  document.body.appendChild(modalOverlay);
+  const render = () => {
+    modalOverlay.innerHTML = buildModalHtml();
+    bindHandlers();
+  };
 
   const onKeyDown = (e) => {
     if (e.key === "Escape") closeModal();
@@ -1209,16 +1244,14 @@ export function openExtractModal(uniqueId) {
     modalOverlay.remove();
   };
 
+  document.body.appendChild(modalOverlay);
+
   window.addEventListener("keydown", onKeyDown);
-  modalOverlay.querySelector(".rebuild-modal-close-btn").onclick = closeModal;
   modalOverlay.addEventListener("click", (e) => {
     if (e.target === modalOverlay) closeModal();
   });
 
-  const copyBtn = modalOverlay.querySelector(`#btn-extract-copy-${uniqueId}`);
-  if (copyBtn) {
-    copyBtn.onclick = () => copyTextWithFeedback(extractText, copyBtn);
-  }
+  render();
 }
 
 function escapeHtml(text) {

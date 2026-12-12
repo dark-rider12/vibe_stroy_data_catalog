@@ -4867,11 +4867,11 @@ path.ln-edge-line {
     border-radius: 8px;
     padding: 10px 14px;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 12px;
-    flex-wrap: wrap;
-    max-height: 80px;
+    max-height: 140px;
     overflow-y: auto;
+    overflow-x: hidden;
     flex-shrink: 0;
 }
 
@@ -4881,13 +4881,19 @@ path.ln-edge-line {
     text-transform: uppercase;
     letter-spacing: 0.5px;
     color: #475569;
+    flex: 0 0 auto;
+    padding-top: 4px;
 }
 
 .rebuild-steps-list {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
+    align-content: flex-start;
     gap: 8px;
     flex-wrap: wrap;
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 2px 0;
 }
 
 .rebuild-step-item {
@@ -4902,6 +4908,9 @@ path.ln-edge-line {
     color: #1E293B;
     transition: all 0.15s ease;
     position: relative;
+    flex: 0 1 auto;
+    max-width: 100%;
+    min-width: 0;
 }
 
 .rebuild-step-item.is-removable:hover {
@@ -5155,12 +5164,54 @@ path.ln-edge-line {
     gap: 8px;
     font-size: 12px;
     color: #334155;
+    padding: 2px 4px;
+    border-radius: 6px;
+}
+
+.rebuild-extract-mapping-item.is-removable:hover {
+    background: #FFFFFF;
 }
 
 .rebuild-extract-mapping-item code {
     font-family: 'JetBrains Mono', Consolas, monospace;
     font-size: 11.5px;
     color: var(--text-dark, #0F172A);
+}
+
+.rebuild-extract-zname {
+    flex: 0 1 auto;
+}
+
+.rebuild-extract-remove-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    margin-left: auto;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: #E2E8F0;
+    color: #64748B;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.15s ease, background 0.15s ease, color 0.15s ease, transform 0.15s ease;
+}
+
+.rebuild-extract-mapping-item.is-removable:hover .rebuild-extract-remove-btn {
+    opacity: 1;
+    pointer-events: auto;
+}
+
+.rebuild-extract-remove-btn:hover {
+    background: #FEE2E2;
+    color: #EF4444;
+    transform: scale(1.15);
 }
 
 .rebuild-extract-empty {
